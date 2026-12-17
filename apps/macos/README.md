@@ -69,6 +69,24 @@ and heartbeat cadence. Notification confirmation, standby suppression, and retry
 rules remain in effect. These reads use local Codex metadata; reconciliation
 uploads use the existing authenticated outbox and hosted ingestion path.
 
+## Recovering from an interrupted local scan
+
+If Codex metadata becomes unreadable, Status Watchr keeps the last successful
+inventory. The dashboard shows **Last known** and a warning beside the Mac
+check-in when it receives the unavailable status. A fresh check-in confirms
+the Mac is reporting, even when the agent list may be outdated.
+
+After SQLite reports that it cannot open a file and the matching write-ahead
+log is absent, the Mac checks for that file on the five-second local timer.
+It retries the database after at most one minute even if the file stays absent.
+A manual refresh bypasses the wait. Status Watchr never creates or repairs
+the Codex databases.
+
+The first successful scan refreshes active conversations and up to ten recent
+conversations. Previously observed runs keep their usual completion checks.
+Recovered historical rows do not trigger alerts. The dashboard reflects
+recovery on its next refresh.
+
 ## Build and verify source
 
 Use the source archive or repository checkout, with Swift 6.2 or newer. The

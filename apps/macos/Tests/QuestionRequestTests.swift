@@ -58,6 +58,22 @@ final class QuestionRequestTests: XCTestCase {
         }
     }
 
+    @MainActor func testBatchedAnswersStayScopedToTheirHistoryAndTimeWindow() throws {
+        try withFixture { home, _, _ in
+            try addAnswer(home, index: 0)
+            try execute(home.appendingPathComponent("thread_history_1.sqlite"), """
+                INSERT INTO thread_items SELECT 'other',turn_id,item_type,created_at_ms,
+                  replace(item_json,'call_fixture','call_other') FROM thread_items;
+                INSERT INTO thread_items SELECT 'expired',turn_id,item_type,0,item_json FROM thread_items;
+                """)
+            let store = QuestionAnswerStore(codexHome: home)
+            let answers = try XCTUnwrap(store.read(historyIDs: [history, "other", "expired"], since: Date().addingTimeInterval(-60)))
+            XCTAssertEqual(answers[history]?.map(\.attentionID), ["call_fixture:0"])
+            XCTAssertEqual(answers["other"]?.map(\.attentionID), ["call_other:0"])
+            XCTAssertNil(answers["expired"])
+        }
+    }
+
     @MainActor func testUnavailableAnswerSourceWithholdsAlert() throws {
         try withFixture { home, controller, events in
             controller.handleHook(hook(session: task))

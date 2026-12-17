@@ -78,3 +78,21 @@ it('retries a failed activity request without confusing the error with missing s
   await act(async () => button('Try again').click());
   expect(container.querySelector('.activity-empty h3')?.textContent).toBe('Connect your Mac');
 });
+
+it('keeps existing agents visible and marks them as outdated only until the Mac can read Codex again', async () => {
+  hasActivity = true;
+  health = connected();
+  await mount();
+  const refresh = () => act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Refresh now"]')!.click());
+  expect(container.querySelector('.session-card h3')?.textContent).toBe('Demo review');
+  health.source_available = false;
+  await refresh();
+  expect(container.querySelector('.demo-badge')?.textContent).toBe('Last known');
+  expect(container.querySelector('.mac-check-in [role="status"]')?.textContent).toContain('Agent statuses may be outdated');
+  expect(container.querySelector('.session-card h3')?.textContent).toBe('Demo review');
+  health = connected();
+  await refresh();
+  expect(container.querySelector('.demo-badge')?.textContent).toBe('Live data');
+  expect(container.querySelector('.mac-check-in [role="status"]')).toBeNull();
+  expect(container.querySelector('.session-card h3')?.textContent).toBe('Demo review');
+});

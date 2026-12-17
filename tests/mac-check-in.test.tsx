@@ -42,3 +42,18 @@ it("does not invent a check-in when the timestamp is missing or invalid", async 
     expect(container.textContent).toBe("Mac last checked in: just now");
   } finally { await act(async () => root.unmount()); }
 });
+
+it("marks agent statuses as potentially outdated even with a fresh Mac check-in and clears on recovery", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const receivedAt = new Date().toISOString();
+  try {
+    await act(async () => root.render(<MacCheckIn receivedAt={receivedAt} sourceAvailable={false} />));
+    expect(container.querySelector("time")?.dateTime).toBe(receivedAt);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("Agent statuses may be outdated");
+    await act(async () => root.render(<MacCheckIn receivedAt={receivedAt} sourceAvailable />));
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    expect(container.querySelector("time")?.dateTime).toBe(receivedAt);
+  } finally { await act(async () => root.unmount()); }
+});

@@ -21,13 +21,13 @@ struct ConnectorEventDeduper {
     }
 }
 
-/// Take one baseline per monitoring session. Later scans may discover new runs,
+/// Take a baseline at startup and after a source interruption. Later scans may discover new runs,
 /// but must not trickle the rest of the startup history into the outbox.
 private struct StartupHistory {
     var skipped = Set<String>()
     var recent = Set<String>()
 
-    init(threads: [[String: Any]], histories: [String: [LocalSessionState]]) {
+    init(threads: [[String: Any]], histories: [String: [LocalSessionState]], liveTurns: Set<String>) {
         var candidates: [(session: String, timestamp: String, child: Bool)] = []
         for thread in threads {
             guard let id = thread["id"] as? String, let turns = histories[id] else { continue }
@@ -38,6 +38,8 @@ private struct StartupHistory {
                 }
                 guard let marker = turn.marker else { continue }
                 let session = turnSessionID(threadID: id, turnID: marker)
+                // A known live run still follows normal completion confirmation.
+                if liveTurns.contains(session), turn.occurredAt != nil { continue }
                 skipped.insert(session)
                 // Only the latest turn represents a dashboard row. Never date missing history as now.
                 guard index == 0, let timestamp = turn.occurredAt else { continue }
@@ -268,8 +270,8 @@ final class ConnectorController: ObservableObject {
     private var queuedReviewExclusions = Set<String>()
     private let threadStore: CodexThreadStore
     private let finalReplyStore = CodexFinalReplyStore()
-    private var inventoryFailure: CodexMetadataReadFailure?
-    private var activeHistoryFailure: CodexMetadataReadFailure?
+    private var missingWAL: MissingWALRetry?
+    private var liveTurns = Set<String>()
     private var hookRequestID: Int?
     @Published private var pendingAttention: [String: PendingAttention] = [:] {
         didSet {
@@ -314,6 +316,8 @@ final class ConnectorController: ObservableObject {
     private let deliveryAttempts = DeliveryAttempts()
     private var deliveryRetryAfter = Date.distantPast
     private var healthSentAt: Date = .distantPast
+    private var lastHealthAvailability: Bool?
+    private var sendingHealth = false
     private var outputBuffer = Data()
     private var nextRequestID = 1
     private var contexts: [String: ThreadContext] = [:]
@@ -514,6 +518,7 @@ final class ConnectorController: ObservableObject {
     }
 
     func refresh() {
+        missingWAL = nil
         heartbeatThrottle.reset()
         requestScan()
     }
@@ -609,6 +614,8 @@ final class ConnectorController: ObservableObject {
     }
 
     private func reconcileStartup() {
+        missingWAL = nil
+        liveTurns.removeAll()
         startupHistory = nil
         startupUploads.removeAll()
         reportedEventKeys = ConnectorEventDeduper()
@@ -685,6 +692,11 @@ final class ConnectorController: ObservableObject {
     }
 
     private func requestScan() {
+        scanLocalHistory(refreshInventory: true)
+        if process?.isRunning == true { hookRequestID = send(method: "hooks/list", params: [:]) }
+    }
+
+    private func refreshConversationMetadata() {
         if !previewOnly, !token.isEmpty, let rows = threadStore.conversationRelationships() {
             for report in conversationRelationshipEvents(rows) where !queuedRelationships.contains(report.id) {
                 do {
@@ -712,45 +724,61 @@ final class ConnectorController: ObservableObject {
                 } catch { lastError = "Could not queue internal review exclusions; will retry." }
             }
         }
-        let activeHistoryIDs: Set<String>
-        switch turnStateStore.readActiveThreadIDs() {
-        case .available(let ids): activeHistoryIDs = ids; activeHistoryFailure = nil
-        case .unavailable(let failure): activeHistoryIDs = []; activeHistoryFailure = failure
-        }
-        switch threadStore.read(includingActiveHistoryIDs: activeHistoryIDs) {
-        case .available(let threads):
-            cachedThreads = threads
-            inventoryFailure = nil
-            scannedThreadCount = threads.count
-        case .unavailable(let failure):
-            inventoryFailure = failure
-            cachedThreads = []
-            scannedThreadCount = 0
-        }
-        scanLocalHistory()
-        if process?.isRunning == true { hookRequestID = send(method: "hooks/list", params: [:]) }
     }
 
-    private func scanLocalHistory() {
-        confirmQuestions()
-        let historyRead = turnStateStore.readHistories(forThreads: cachedThreads)
-        let histories: [String: [LocalSessionState]]
-        let historyFailure: CodexMetadataReadFailure?
-        switch historyRead {
-        case .available(let values):
-            histories = values
-            historyFailure = nil
-        case .unavailable(let failure):
-            histories = [:]
-            historyFailure = failure
+    private func scanLocalHistory(refreshInventory: Bool = false) {
+        if missingWAL?.shouldWait() == true {
+            sendHealth(sourceAvailable: false)
+            return
         }
-        if startupHistory == nil, inventoryFailure == nil, historyFailure == nil,
-           cachedThreads.isEmpty || !histories.isEmpty {
-            startupHistory = StartupHistory(threads: cachedThreads, histories: histories)
+        missingWAL = nil
+        let recovering = sourceFreshness.degradedSince != nil
+        let discover = refreshInventory || recovering || startupHistory == nil
+        var threads = cachedThreads
+        if discover {
+            let discovery = turnStateStore.readActiveThreadIDs()
+            let ids: Set<String>
+            switch discovery {
+            case .available(let active): ids = active
+            case .unavailable: ids = []
+            }
+            switch threadStore.read(includingActiveHistoryIDs: ids) {
+            case .available(let rows): threads = rows
+            case .unavailable(let failure):
+                return sourceFailed(inventoryDiagnosticCategory(failure), failure.sqliteDetails)
+            }
+            if case .unavailable(let failure) = discovery {
+                return sourceFailed(turnHistoryDiagnosticCategory(failure), failure.sqliteDetails)
+            }
+        }
+
+        let histories: [String: [LocalSessionState]]
+        switch turnStateStore.readHistories(forThreads: threads) {
+        case .available(let values): histories = values
+        case .unavailable(let failure):
+            return sourceFailed(turnHistoryDiagnosticCategory(failure), failure.sqliteDetails)
+        }
+        guard threads.isEmpty || !histories.isEmpty else { return sourceFailed(.turnHistoryEmpty) }
+
+        // Commit only complete reads. Never interpret an unreadable source as
+        // an empty inventory or use cached rows to manufacture fresh events.
+        if discover {
+            cachedThreads = threads
+            scannedThreadCount = threads.count
+            refreshConversationMetadata()
+        }
+        if startupHistory == nil || recovering {
+            startupHistory = StartupHistory(threads: threads, histories: histories, liveTurns: liveTurns)
+            heartbeatThrottle.reset()
             collectingStartupEvents = true
         }
         defer { collectingStartupEvents = false }
         let projected = histories.compactMapValues { $0.first }
+        liveTurns = Set(projected.compactMap { id, state in
+            guard case let .working(marker, _) = state else { return nil }
+            return turnSessionID(threadID: id, turnID: marker)
+        })
+        confirmQuestions()
         matchedThreadCount = 0
         for thread in cachedThreads {
             guard let id = thread["id"] as? String else { continue }
@@ -767,31 +795,18 @@ final class ConnectorController: ObservableObject {
                 }
             }
         }
-        let sourceFailure: DiagnosticCategory?
-        if let inventoryFailure {
-            sourceFailure = inventoryDiagnosticCategory(inventoryFailure)
-        } else if cachedThreads.isEmpty {
-            sourceFailure = nil
-        } else if let activeHistoryFailure {
-            sourceFailure = turnHistoryDiagnosticCategory(activeHistoryFailure)
-        } else if let historyFailure {
-            sourceFailure = turnHistoryDiagnosticCategory(historyFailure)
-        } else if projected.isEmpty {
-            sourceFailure = .turnHistoryEmpty
-        } else {
-            sourceFailure = nil
-        }
-        let sourceAvailable = sourceFailure == nil
-        sourceFreshness.observe(available: sourceAvailable, at: Date())
-        if let sourceFailure {
-            diagnostics.record(.localSource, category: sourceFailure,
-                               sqliteDetails: inventoryFailure?.sqliteDetails ?? activeHistoryFailure?.sqliteDetails ?? historyFailure?.sqliteDetails,
-                               queued: pendingEventCount)
-        }
-        else { diagnostics.success(.localSource, queued: pendingEventCount) }
-        if sourceAvailable { state = pendingAttention.isEmpty ? .connected : .needsYou }
-        else { state = .failed("Local run metadata is unavailable.") }
-        sendHealth(sourceAvailable: sourceAvailable)
+        sourceFreshness.observe(available: true, at: Date())
+        diagnostics.success(.localSource, queued: pendingEventCount)
+        state = pendingAttention.isEmpty ? .connected : .needsYou
+        sendHealth(sourceAvailable: true)
+    }
+
+    private func sourceFailed(_ category: DiagnosticCategory, _ details: CodexSQLiteFailureDetails? = nil) {
+        missingWAL = MissingWALRetry(details: details, home: threadStore.codexHome, inventory: category == .inventoryQueryFailed)
+        sourceFreshness.observe(available: false, at: Date())
+        diagnostics.record(.localSource, category: category, sqliteDetails: details, queued: pendingEventCount)
+        state = .failed("Local run metadata is unavailable.")
+        sendHealth(sourceAvailable: false)
     }
 
     private func inventoryDiagnosticCategory(_ failure: CodexMetadataReadFailure) -> DiagnosticCategory {
@@ -1177,8 +1192,9 @@ final class ConnectorController: ObservableObject {
     // Re-read the inventory as well as turn history: resumed tasks can rotate their history identity.
     func confirmPendingCompletions(now: Date = Date()) {
         guard isRunning, !localObservationPaused, !workLease.isConfirmedStandby(), !pendingCompletions.isEmpty else { return }
-        let threads = threadStore.threads() ?? []
-        let histories = turnStateStore.histories(forThreads: threads)
+        let waiting = missingWAL?.shouldWait() == true
+        let threads = waiting ? [] : threadStore.threads() ?? []
+        let histories = waiting ? [:] : turnStateStore.histories(forThreads: threads)
         let latest = histories.compactMapValues { $0.first }
         for (key, pending) in pendingCompletions {
             guard now.timeIntervalSince(pending.observedAt) >= completionConfirmationDelay else { continue }
@@ -1200,10 +1216,9 @@ final class ConnectorController: ObservableObject {
             } else if !stillFinished {
                 event["notificationEligible"] = false
             }
-            if !completionAncestorsIdle(threadID: threadID, threads: threads, histories: histories) {
-                event["notificationEligible"] = false
-            }
-            if internalReviewThreads.contains(threadID) || !threadStore.permitsHook(threadID: threadID) {
+            if event["notificationEligible"] as? Bool != false,
+               internalReviewThreads.contains(threadID) || !threadStore.permitsHook(threadID: threadID) ||
+                !completionAncestorsIdle(threadID: threadID, threads: threads, histories: histories) {
                 event["notificationEligible"] = false
             }
             if enqueueEvent(event, eventKey: key, heartbeatKey: pending.heartbeatKey) {
@@ -1257,7 +1272,7 @@ final class ConnectorController: ObservableObject {
     }
 
     func confirmQuestions(now: Date = Date()) {
-        guard questionAlertsEnabled, isRunning, !localObservationPaused, !workLease.isConfirmedStandby() else { return }
+        guard questionAlertsEnabled, isRunning, !localObservationPaused, !workLease.isConfirmedStandby(), missingWAL == nil else { return }
         questions = questions.filter { now.timeIntervalSince($0.value.requestedAt) < 3_600 }
         reportedQuestionAnswers = reportedQuestionAnswers.filter { now.timeIntervalSince($0.value) < 3_600 }
         var questionThreads = cachedThreads
@@ -1265,12 +1280,15 @@ final class ConnectorController: ObservableObject {
         for id in Set(questions.values.map(\.threadID)).subtracting(cachedQuestionIDs) {
             if let thread = threadStore.thread(id: id) { questionThreads.append(thread) }
         }
-        for thread in questionThreads {
-            guard let id = thread["id"] as? String, !internalReviewThreads.contains(id) else { continue }
-            let history = thread["historyId"] as? String ?? id
-            // Unknown source state withholds new alerts. Ordinary work, Stop and new turns never clear questions.
-            guard let answers = questionAnswerStore.read(historyID: history, since: now.addingTimeInterval(-3_600)) else { continue }
-            for answer in answers {
+        let candidates = questionThreads.compactMap { thread -> ([String: Any], String, String)? in
+            guard let id = thread["id"] as? String, !internalReviewThreads.contains(id) else { return nil }
+            return (thread, id, thread["historyId"] as? String ?? id)
+        }
+        // Unknown source state withholds new alerts. Ordinary work, Stop and new turns never clear questions.
+        guard let answers = questionAnswerStore.read(historyIDs: Set(candidates.map { $0.2 }),
+                                                     since: now.addingTimeInterval(-3_600)) else { return }
+        for (thread, id, history) in candidates {
+            for answer in answers[history] ?? [] {
                 let key = "\(id):\(answer.attentionID)"
                 questions.removeValue(forKey: key)
                 if reportedQuestionAnswers[key] == nil,
@@ -1373,9 +1391,12 @@ final class ConnectorController: ObservableObject {
     }
 
     private func sendHealth(sourceAvailable: Bool) {
-        guard workLease.allowsWork(), Date().timeIntervalSince(healthSentAt) >= 60, !token.isEmpty,
+        guard !sendingHealth, workLease.allowsWork(), !token.isEmpty,
+              lastHealthAvailability != sourceAvailable || Date().timeIntervalSince(healthSentAt) >= 60,
               let url = URL(string: "\(siteURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/collector"), canUseWatchrServer(url) else { return }
         healthSentAt = Date()
+        lastHealthAvailability = sourceAvailable
+        sendingHealth = true
         let body: [String: Any] = [
             "sourceAvailable": sourceAvailable,
             "hookTrust": hookReadiness == .ready ? "trusted" : hookReadiness == .untrusted ? "untrusted" : "unknown",
@@ -1388,6 +1409,13 @@ final class ConnectorController: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
         Task {
+            defer {
+                // Serialize transitions so a delayed failure cannot overwrite recovery.
+                sendingHealth = false
+                if isRunning, !localObservationPaused {
+                    sendHealth(sourceAvailable: sourceFreshness.degradedSince == nil)
+                }
+            }
             do {
                 let (_, response) = try await ConnectionTelemetry.recorder.data(for: request, session: ingestSession, operation: .health, trigger: .automatic)
                 if let http = response as? HTTPURLResponse {
