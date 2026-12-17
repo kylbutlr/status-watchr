@@ -29,12 +29,15 @@ final class DiagnosticHistory {
     let file: URL
     private(set) var entries: [DiagnosticEntry] = []
     private(set) var storageFailed = false
+    private let inMemory: Bool
     private var persistedAt = Date.distantPast
     private let retention: TimeInterval = 7 * 86_400
 
     init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Status Watchr/diagnostics"), now: Date = Date()) {
+        .appendingPathComponent("Library/Application Support/Status Watchr/diagnostics"), now: Date = Date(), inMemory: Bool = false) {
         file = directory.appendingPathComponent("history.json")
+        self.inMemory = inMemory
+        guard !inMemory else { return }
         do {
             if FileManager.default.fileExists(atPath: file.path) {
                 let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -104,6 +107,7 @@ final class DiagnosticHistory {
     }
 
     private func persist(now: Date) {
+        guard !inMemory else { return }
         do {
             let directory = file.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

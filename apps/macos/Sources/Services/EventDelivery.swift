@@ -56,14 +56,19 @@ struct DeliveryBatchResult {
 
 /// Transport is injectable so recovery uses the same path in offline tests and the app.
 @MainActor
-func deliverBatch(outbox: EventOutbox, shouldContinue: () -> Bool, diagnostics: DiagnosticHistory? = nil, attempts: DeliveryAttempts? = nil,
+func deliverBatch(outbox: EventOutbox, startupIDs: Set<String> = [], shouldContinue: () -> Bool, diagnostics: DiagnosticHistory? = nil, attempts: DeliveryAttempts? = nil,
                   send: (Data) async throws -> Int) async -> DeliveryBatchResult {
     var result = DeliveryBatchResult()
     do {
-        // Classify previously queued reviews before replaying their old activity events.
-        let pending = try outbox.pending()
-        let files = pending.filter { $0.lastPathComponent.hasPrefix("codex-exclusion-") }
-            + pending.filter { !$0.lastPathComponent.hasPrefix("codex-exclusion-") }
+        // Only freshly classified, non-review startup rows may jump the backlog.
+        // Exclusion reports still gate all previously queued activity.
+        var startup = [URL](), exclusions = [URL](), backlog = [URL]()
+        for file in try outbox.pending() {
+            if file.lastPathComponent.hasPrefix("codex-exclusion-") { exclusions.append(file) }
+            else if startupIDs.contains(file.deletingPathExtension().lastPathComponent) { startup.append(file) }
+            else { backlog.append(file) }
+        }
+        let files = startup + exclusions + backlog
         attempts?.retain(files)
         for file in files.prefix(50) {
             guard shouldContinue() else { break }

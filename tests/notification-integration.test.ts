@@ -459,6 +459,27 @@ describe("private ingestion and notifications with embedded PostgreSQL", () => {
     expect(send.mock.calls[0][5]).toBe("A concise final answer.");
     expect((await db.query<{ reply_preview: string | null }>("select reply_preview from notification_deliveries")).rows[0].reply_preview).toBeNull();
   });
+  it("orders restored conversations by actual activity and keeps delayed heartbeats stale", async () => {
+    const lastWeek = new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const now = new Date().toISOString();
+    const recent = sourceTime();
+    await ingest(event({ sessionId: "old", threadId: "old", eventId: "old", occurredAt: lastWeek, observedAt: now }));
+    await ingest(event({ sessionId: "delayed", threadId: "delayed", eventId: "delayed", status: "working", occurredAt: lastWeek, observedAt: lastWeek }));
+    const before = await (await handler(request("/sessions"))).json();
+    const restored = event({ occurredAt: recent, observedAt: recent, notificationEligible: false });
+    expect((await ingest(restored)).status).toBe(202);
+    expect((await ingest(restored)).status).toBe(202);
+    await ingest(event({ sessionId: "live", threadId: "live", eventId: "live", status: "working", occurredAt: lastWeek, observedAt: now }));
+    const snapshot = await (await handler(request(`/sessions?since=${encodeURIComponent(before.revision)}`))).json();
+    expect(snapshot.sessions).toMatchObject([
+      { id: "live", status: "working" },
+      { id: "thread:turn:run", status: "finished", last_seen_at: recent },
+      { id: "old", status: "finished", last_seen_at: lastWeek },
+      { id: "delayed", status: "stale" },
+    ]);
+    expect((await db.query("select id from notification_deliveries")).rows).toEqual([]);
+    expect((await db.query("select id from agent_events where session_id = 'thread:turn:run'")).rows).toHaveLength(1);
+  });
   it("does not replay older state over a completion, even with a new observation timestamp", async () => {
     await ingest(event());
     await ingest(event({ eventId: "old", status: "working", occurredAt: new Date(Date.now() - 60_000).toISOString(), observedAt: new Date().toISOString() }));

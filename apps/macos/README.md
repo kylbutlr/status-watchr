@@ -52,6 +52,18 @@ non-archived, non-review conversation whose latest projected turn is in progress
 Resumed history IDs stay attached to their original conversation. Old orphaned
 in-progress turns do not override a newer completed turn.
 
+The first readable scan also restores the latest run for up to ten recently
+finished, failed or interrupted conversations. Main conversations take priority
+over grouped subtasks. All running conversations remain eligible independently
+of this limit. The snapshot keeps original run times and does not send alerts
+or reply previews for past work. New completions still follow normal confirmation.
+
+Once uploads are allowed, freshly classified startup rows go ahead of the
+backlog. Internal review exclusions still precede replay of older activity.
+The dashboard picks up the changes on its next refresh. It orders completed
+runs within each status by their actual end time and checks heartbeat age
+against observation time so an offline retry cannot make old work look active.
+
 Resume bypasses the heartbeat throttle once, then returns to the configured scan
 and heartbeat cadence. Notification confirmation, standby suppression, and retry
 rules remain in effect. These reads use local Codex metadata; reconciliation

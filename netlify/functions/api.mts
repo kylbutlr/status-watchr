@@ -166,7 +166,7 @@ async function route(request: Request, { database: openDatabase = database, hasS
           coalesce((select created_at from agent_events order by created_at desc limit 1), '-infinity'::timestamptz)
         )::text,
         ':',
-        (select count(*) from agent_sessions where status in ('working', 'needs_you') and updated_at < now() - interval '2 hours'),
+        (select count(*) from agent_sessions where status in ('working', 'needs_you') and least(updated_at, last_seen_at) < now() - interval '2 hours'),
         ':reviews:', coalesce((select max(reported_at)::text from internal_review_threads), 'empty'),
         ':', (select count(*) from internal_review_threads),
         ':relationships:', coalesce((select max(reported_at)::text from conversation_relationships), 'empty'),
@@ -195,14 +195,16 @@ async function route(request: Request, { database: openDatabase = database, hasS
       ), visible_sessions as (
         select id, thread_id, turn_id, title, repo, branch,
           case
-            when status in ('working', 'needs_you') and updated_at < now() - interval '2 hours' then 'stale'
+            when status in ('working', 'needs_you') and least(updated_at, last_seen_at) < now() - interval '2 hours' then 'stale'
             else status
           end as status,
           case
-            when status in ('working', 'needs_you') and updated_at < now() - interval '2 hours' then 'No recent collector heartbeat'
+            when status in ('working', 'needs_you') and least(updated_at, last_seen_at) < now() - interval '2 hours' then 'No recent collector heartbeat'
             else status_detail
           end as status_detail,
-          last_seen_at, last_event_at, started_at, finished_at
+          -- Re-reading a terminal run must not move it ahead of newer work.
+          case when status in ('finished', 'failed', 'stale') then coalesce(finished_at, last_event_at, last_seen_at)
+            else last_seen_at end as last_seen_at, last_event_at, started_at, finished_at
         from ranked_sessions session
         where task_rank = 1
           and lower(coalesce(thread_id, id)) in (select thread_id from conversation_roots where thread_id = root_thread_id)

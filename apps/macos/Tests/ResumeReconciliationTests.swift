@@ -24,6 +24,27 @@ final class ResumeReconciliationTests: XCTestCase {
             """)
     }
 
+    @MainActor func testLocalStartupSnapshotWhenExplicitlyRequested() throws {
+        guard ProcessInfo.processInfo.environment["WATCHR_VERIFY_STARTUP"] == "1" else {
+            throw XCTSkip("Read-only local startup check is opt-in.")
+        }
+        var working = 0, recent = 0
+        let controller = ConnectorController(previewOnly: true, eventSink: { event in
+            if event["status"] as? String == "working" { working += 1 }
+            else {
+                recent += 1
+                XCTAssertEqual(event["notificationEligible"] as? Bool, false)
+                XCTAssertNil(event["replyPreview"])
+            }
+        })
+        controller.start()
+        defer { controller.stop() }
+        XCTAssertEqual(controller.state, .connected)
+        XCTAssertLessThanOrEqual(recent, 10)
+        XCTAssertGreaterThan(working + recent, 0)
+        print("Local startup snapshot: \(working) working, \(recent) recent. No uploads.")
+    }
+
     @MainActor func testStartPublishesAlreadyRunningConversationWithoutANewHook() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -36,6 +57,74 @@ final class ResumeReconciliationTests: XCTestCase {
                       "Starting monitoring must reconcile work that was already in progress, without a new state transition or hook")
         XCTAssertFalse(events.contains { $0["status"] as? String == "finished" && $0["notificationEligible"] as? Bool != false },
                        "Startup history must not replay old completion alerts")
+    }
+
+    @MainActor func testStartRefreshesRecentConversationsWithoutWaitingForNewActivity() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try fixture(directory)
+        let now = Int(Date().timeIntervalSince1970)
+        for n in 1...12 {
+            let end = now - (n == 1 ? 5 : n * 3600)
+            try execute(directory.appendingPathComponent("state_5.sqlite"), """
+                INSERT INTO threads VALUES ('task-\(n)', 'Recent task', '', '/fixture', 0, \(n));
+                """)
+            try execute(directory.appendingPathComponent("thread_history_1.sqlite"), """
+                INSERT INTO thread_turns VALUES ('task-\(n)', 'run-\(n)', 'completed', \(end - 30), \(end), 1);
+                """)
+        }
+        var events: [[String: Any]] = []
+        let controller = ConnectorController(previewOnly: true, codexHome: directory, eventSink: { events.append($0) })
+        controller.start()
+        defer { controller.stop() }
+        let recent = events.filter { $0["status"] as? String == "finished" }
+        XCTAssertEqual(Set(recent.compactMap { $0["threadId"] as? String }), Set((1...10).map { "task-\($0)" }))
+        XCTAssertEqual(recent.count, 10)
+        XCTAssertTrue(recent.allSatisfy { $0["notificationEligible"] as? Bool == false && $0["replyPreview"] == nil })
+        XCTAssertTrue(recent.allSatisfy { $0["observedAt"] as? String == $0["occurredAt"] as? String })
+        XCTAssertTrue(events.contains { $0["turnId"] as? String == "already-running" })
+        events.removeAll()
+        controller.scheduledLocalScan()
+        controller.scheduledInventoryScan()
+        controller.confirmPendingCompletions(now: Date().addingTimeInterval(6))
+        XCTAssertTrue(events.isEmpty, "Polling must not replay the rest of the history or alert on a recovered finish")
+
+        try execute(directory.appendingPathComponent("thread_history_1.sqlite"), """
+            UPDATE thread_turns SET status='completed', completed_at=\(now) WHERE turn_id='already-running';
+            """)
+        controller.scheduledLocalScan()
+        XCTAssertTrue(events.isEmpty)
+        controller.confirmPendingCompletions(now: Date().addingTimeInterval(6))
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?["turnId"] as? String, "already-running")
+        XCTAssertNotEqual(events.first?["notificationEligible"] as? Bool, false)
+    }
+
+    @MainActor func testResumeRefreshesTerminalStatesAfterSourceRecovery() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try fixture(directory)
+        let database = directory.appendingPathComponent("thread_history_1.sqlite")
+        try execute(database, """
+            UPDATE thread_turns SET status='failed', completed_at=started_at+1 WHERE turn_id='already-running';
+            ALTER TABLE thread_turns RENAME TO unavailable;
+            """)
+        var events: [[String: Any]] = []
+        let controller = ConnectorController(previewOnly: true, codexHome: directory, eventSink: { events.append($0) })
+        controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(events.isEmpty)
+        try execute(database, "ALTER TABLE unavailable RENAME TO thread_turns;")
+        controller.scheduledInventoryScan()
+        XCTAssertEqual(events.first?["status"] as? String, "failed")
+        XCTAssertEqual(events.first?["notificationEligible"] as? Bool, false)
+        events.removeAll()
+        controller.acceptWorkPermission(WorkSwitchPermission(configured: true, state: "standby", revision: 1, leaseSeconds: 60))
+        try execute(database, "INSERT INTO thread_turns VALUES ('thread','later','interrupted',unixepoch()-10,unixepoch()-5,3);")
+        controller.acceptWorkPermission(WorkSwitchPermission(configured: true, state: "active", revision: 2, leaseSeconds: 60))
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?["status"] as? String, "stale")
+        XCTAssertEqual(events.first?["notificationEligible"] as? Bool, false)
     }
 
     @MainActor func testStandbyResumePublishesAnUnchangedActiveRunImmediately() throws {
