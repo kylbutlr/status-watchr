@@ -4,8 +4,18 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Status Watchr</title>
         <item>
+            <title>1.0.4</title>
+            <pubDate>Thu, 17 Dec 2026 05:22:19 +0000</pubDate>
+            <link>https://statuswatchr.netlify.app</link>
+            <sparkle:version>1000004</sparkle:version>
+            <sparkle:shortVersionString>1.0.4</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://statuswatchr.netlify.app/updates/Status-Watchr-1.0.4.zip" length="2127154" type="application/octet-stream" sparkle:edSignature="wILZKUFDcc7ueMGVZrOAVazz5dc9il3PtIxaZK+O4ViLcd5xvpjPHzZ23nWLW6jzCIYe2kCinF4MkMv30dynAg=="></enclosure>
+        </item>
+        <item>
             <title>1.0.3</title>
-            <pubDate>Thu, 17 Dec 2026 02:17:01 +0000</pubDate>
+            <pubDate>Thu, 17 Dec 2026 05:22:19 +0000</pubDate>
             <link>https://statuswatchr.netlify.app</link>
             <sparkle:version>1000003</sparkle:version>
             <sparkle:shortVersionString>1.0.3</sparkle:shortVersionString>
@@ -15,7 +25,7 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
         <item>
             <title>1.0.2</title>
-            <pubDate>Thu, 17 Dec 2026 02:17:01 +0000</pubDate>
+            <pubDate>Thu, 17 Dec 2026 05:22:19 +0000</pubDate>
             <link>https://statuswatchr.netlify.app</link>
             <sparkle:version>1000002</sparkle:version>
             <sparkle:shortVersionString>1.0.2</sparkle:shortVersionString>
@@ -23,18 +33,8 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://statuswatchr.netlify.app/updates/Status-Watchr-1.0.2.zip" length="2517840" type="application/octet-stream" sparkle:edSignature="l0twvS+xSeFd/eXplMbwT/ig/1uDMUza+NkIZhk8GgJtfkOZg0vWa3la5EWgaW4pwcsfLoV1vunVCHId3vWlCw=="></enclosure>
         </item>
-        <item>
-            <title>1.0.1</title>
-            <pubDate>Thu, 17 Dec 2026 02:17:01 +0000</pubDate>
-            <link>https://statuswatchr.netlify.app</link>
-            <sparkle:version>1000001</sparkle:version>
-            <sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://statuswatchr.netlify.app/updates/Status-Watchr-1.0.1.zip" length="2516854" type="application/octet-stream" sparkle:edSignature="c32afGzGM2wZonOyAwq0rOM5PEcvan7S/XyWkmPtbHjVVZi9Zi4CSHx8KcZ5wK/24/VJENBV17JAbP9ORxhVAg=="></enclosure>
-        </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: xKIGAuvpK/A8fCchy0Tu3ucIIUrFzqYf3T0OItgmtJ7tgT8+vfXvoHEF5YnVsFidWu8hfqmXPw+ZvzkDh4JEDw==
+edSignature: qUdCGP+72xbb/wbjh+lqfmi34TeIC/MO5CAdyLSRf0L9vUNRw9EyZl1iGyu4Ickrh1cMwV2io/C9hPAqZ/BMCg==
 length: 2651
 -->
