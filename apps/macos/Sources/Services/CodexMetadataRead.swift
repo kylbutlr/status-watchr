@@ -53,3 +53,25 @@ enum CodexActiveThreadIDsRead: Equatable {
     case available(Set<String>)
     case unavailable(CodexMetadataReadFailure)
 }
+
+/// A missing sidecar is a retry hint only after an actual CANTOPEN. A database
+/// without a WAL may be perfectly readable. Always retry SQL to prove recovery.
+struct MissingWALRetry {
+    private let wal: URL
+    private let retryAt: TimeInterval
+
+    init?(details: CodexSQLiteFailureDetails?, home: URL, inventory: Bool,
+          uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let details, details.resultCode & 0xff == SQLITE_CANTOPEN,
+              let version = details.databaseVersion else { return nil }
+        let prefix = inventory ? "state_" : "thread_history_"
+        wal = home.appendingPathComponent("\(prefix)\(version).sqlite-wal")
+        guard !FileManager.default.fileExists(atPath: wal.path) else { return nil }
+        retryAt = uptime + 60
+    }
+
+    func shouldWait(uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        // Bound the delay even if Codex rotates versions or changes journal mode.
+        uptime < retryAt && !FileManager.default.fileExists(atPath: wal.path)
+    }
+}

@@ -32,7 +32,10 @@ enum QuestionHookMetadata {
 /// question text and answer values never leave the read-only SQL expression.
 struct QuestionAnswerStore {
     let codexHome: URL
-    func read(historyID: String, since: Date) -> [QuestionAnswer]? {
+    // One read-only connection and statement per pass, even if the source
+    // disappears between the turn scan and the question check.
+    func read(historyIDs: Set<String>, since: Date) -> [String: [QuestionAnswer]]? {
+        guard !historyIDs.isEmpty else { return [:] }
         let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil)) ?? []
         guard let file = files.compactMap({ url -> (Int, URL)? in
             let name = url.lastPathComponent
@@ -74,19 +77,23 @@ struct QuestionAnswerStore {
         }
         defer { sqlite3_finalize(statement) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(statement, 1, historyID, -1, transient)
-        sqlite3_bind_int64(statement, 2, Int64(since.timeIntervalSince1970 * 1_000))
-        var result: [QuestionAnswer] = []
-        var step = sqlite3_step(statement)
-        while step == SQLITE_ROW {
-            if let identity = sqlite3_column_text(statement, 0), let turn = sqlite3_column_text(statement, 1),
-               let answerID = Self.attentionID(String(cString: identity)) {
-                result.append(QuestionAnswer(attentionID: answerID, turnID: String(cString: turn),
-                    answeredAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2) / 1_000)))
+        guard sqlite3_bind_int64(statement, 2, Int64(since.timeIntervalSince1970 * 1_000)) == SQLITE_OK else { return nil }
+        var answers: [String: [QuestionAnswer]] = [:]
+        for historyID in historyIDs {
+            guard sqlite3_reset(statement) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 1, historyID, -1, transient) == SQLITE_OK else { return nil }
+            var step = sqlite3_step(statement)
+            while step == SQLITE_ROW {
+                if let identity = sqlite3_column_text(statement, 0), let turn = sqlite3_column_text(statement, 1),
+                   let answerID = Self.attentionID(String(cString: identity)) {
+                    answers[historyID, default: []].append(QuestionAnswer(attentionID: answerID, turnID: String(cString: turn),
+                        answeredAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2) / 1_000)))
+                }
+                step = sqlite3_step(statement)
             }
-            step = sqlite3_step(statement)
+            guard step == SQLITE_DONE else { return nil }
         }
-        return step == SQLITE_DONE ? result : nil
+        return answers
     }
 
     static func attentionID(_ value: String) -> String? {

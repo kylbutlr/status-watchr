@@ -54,6 +54,20 @@ final class CodexMetadataReadTests: XCTestCase {
         XCTAssertNotNil(details.schemaVersion)
     }
 
+    func testWALRetryIsBoundedAndOnlyAppliesAfterAnOpenError() throws {
+        let home = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let other = CodexSQLiteFailureDetails(resultCode: SQLITE_BUSY, schemaVersion: nil, databaseVersion: 5)
+        XCTAssertNil(MissingWALRetry(details: other, home: home, inventory: true))
+        let failure = CodexSQLiteFailureDetails(resultCode: SQLITE_CANTOPEN, schemaVersion: nil, databaseVersion: 5)
+        let retry = try XCTUnwrap(MissingWALRetry(details: failure, home: home, inventory: true, uptime: 100))
+        XCTAssertTrue(retry.shouldWait(uptime: 159))
+        XCTAssertFalse(retry.shouldWait(uptime: 160))
+        try Data().write(to: home.appendingPathComponent("state_5.sqlite-wal"))
+        XCTAssertFalse(retry.shouldWait(uptime: 101))
+        XCTAssertNil(MissingWALRetry(details: failure, home: home, inventory: true))
+    }
+
     private func makeDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -247,4 +247,130 @@ final class ResumeReconciliationTests: XCTestCase {
         XCTAssertNil(controller.sourceFreshness.degradedSince)
         XCTAssertEqual(controller.state, .connected)
     }
+
+    // macOS SQLite normally persists WAL files. Let the disposable writer clean
+    // them up on close, as a writer without persistent WALs would.
+    private func openWriter(_ url: URL) throws -> OpaquePointer {
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &handle), SQLITE_OK)
+        let db = try XCTUnwrap(handle)
+        var persist: Int32 = 0
+        XCTAssertEqual(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA user_version=1;", nil, nil, nil), SQLITE_OK)
+        return db
+    }
+
+    @MainActor func testMissingWALPreservesLastScanAndRecoversOnNextLocalTick() throws {
+        for inventory in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try fixture(directory)
+            let state = directory.appendingPathComponent("state_5.sqlite")
+            let history = directory.appendingPathComponent("thread_history_1.sqlite")
+            let affected = inventory ? state : history
+            let writer = try openWriter(affected)
+            let diagnostics = DiagnosticHistory(inMemory: true)
+            var events: [[String: Any]] = []
+            let controller = ConnectorController(diagnostics: diagnostics, previewOnly: true, codexHome: directory,
+                                                 questionAlertsEnabled: true, eventSink: { events.append($0) })
+            controller.start()
+            defer { controller.stop() }
+            XCTAssertEqual(controller.matchedThreadCount, 1)
+            let lastSuccess = controller.sourceFreshness.lastSuccessfulScanAt
+            events.removeAll()
+            XCTAssertEqual(sqlite3_close(writer), SQLITE_OK)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: affected.path + "-wal"))
+            if inventory { controller.scheduledInventoryScan() } else { controller.scheduledLocalScan() }
+            for _ in 0..<10 {
+                controller.scheduledLocalScan()
+                controller.scheduledInventoryScan()
+            }
+            XCTAssertEqual(diagnostics.entries.first?.sqliteCode, SQLITE_CANTOPEN)
+            XCTAssertEqual(diagnostics.entries.first?.occurrences, 1)
+            XCTAssertNotNil(controller.sourceFreshness.degradedSince)
+            XCTAssertEqual(controller.sourceFreshness.lastSuccessfulScanAt, lastSuccess)
+            XCTAssertEqual(controller.scannedThreadCount, 1)
+            XCTAssertEqual(controller.matchedThreadCount, 1)
+            XCTAssertTrue(events.isEmpty)
+
+            let reopened = try openWriter(affected)
+            defer { sqlite3_close(reopened) }
+            try execute(state, """
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<12)
+                INSERT INTO threads SELECT 'new-'||i, 'New task', '', '/fixture', 0, i FROM n;
+                INSERT INTO threads VALUES ('active','New active task','','/fixture',0,0);
+                """)
+            try execute(history, """
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<12)
+                INSERT INTO thread_turns SELECT 'new-'||i,'recent-'||i,'completed',unixepoch()-i-5,unixepoch()-i,1 FROM n;
+                INSERT INTO thread_turns VALUES ('active','new-active','inProgress',unixepoch(),NULL,1);
+                """)
+            controller.scheduledLocalScan()
+            XCTAssertEqual(controller.state, .connected)
+            XCTAssertNil(controller.sourceFreshness.degradedSince)
+            XCTAssertEqual(diagnostics.entries.last?.category, .recovered)
+            XCTAssertEqual(Set(events.filter { $0["status"] as? String == "working" }.compactMap { $0["turnId"] as? String }),
+                           ["already-running", "new-active"])
+            let recent = events.filter { $0["status"] as? String == "finished" }
+            XCTAssertEqual(Set(recent.compactMap { $0["turnId"] as? String }), Set((1...10).map { "recent-\($0)" }))
+            XCTAssertTrue(recent.allSatisfy { $0["notificationEligible"] as? Bool == false && $0["replyPreview"] == nil })
+            events.removeAll()
+            controller.scheduledInventoryScan()
+            controller.scheduledLocalScan()
+            controller.confirmPendingCompletions(now: Date().addingTimeInterval(6))
+            XCTAssertTrue(events.isEmpty)
+        }
+    }
+
+    @MainActor func testStartupWaitsForBothDatabasesAndManualRefreshCanProbeWithoutWAL() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try fixture(directory)
+        let state = directory.appendingPathComponent("state_5.sqlite")
+        let history = directory.appendingPathComponent("thread_history_1.sqlite")
+        for file in [state, history] {
+            let db = try openWriter(file)
+            XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+        }
+        var events: [[String: Any]] = []
+        let controller = ConnectorController(previewOnly: true, codexHome: directory, eventSink: { events.append($0) })
+        controller.start()
+        defer { controller.stop() }
+        XCTAssertNotNil(controller.sourceFreshness.degradedSince)
+        let inventory = try openWriter(state)
+        defer { sqlite3_close(inventory) }
+        controller.scheduledLocalScan()
+        XCTAssertNotNil(controller.sourceFreshness.degradedSince)
+        XCTAssertTrue(events.isEmpty)
+        // A replacement database can legitimately use rollback journaling.
+        try execute(history, "PRAGMA journal_mode=DELETE;")
+        controller.refresh()
+        XCTAssertNil(controller.sourceFreshness.degradedSince)
+        XCTAssertEqual(events.compactMap { $0["turnId"] as? String }, ["already-running"])
+    }
+
+    @MainActor func testRecoveryKeepsConfirmationForPreviouslyObservedRun() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try fixture(directory)
+        let history = directory.appendingPathComponent("thread_history_1.sqlite")
+        var events: [[String: Any]] = []
+        let controller = ConnectorController(previewOnly: true, codexHome: directory, eventSink: { events.append($0) })
+        controller.start()
+        defer { controller.stop() }
+        events.removeAll()
+        try execute(history, "ALTER TABLE thread_turns RENAME TO offline;")
+        controller.scheduledLocalScan()
+        XCTAssertNotNil(controller.sourceFreshness.degradedSince)
+        try execute(history, """
+            ALTER TABLE offline RENAME TO thread_turns;
+            UPDATE thread_turns SET status='completed', completed_at=unixepoch() WHERE turn_id='already-running';
+            """)
+        controller.scheduledLocalScan()
+        XCTAssertTrue(events.isEmpty)
+        controller.confirmPendingCompletions(now: Date().addingTimeInterval(6))
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?["status"] as? String, "finished")
+        XCTAssertNotEqual(events.first?["notificationEligible"] as? Bool, false)
+    }
 }

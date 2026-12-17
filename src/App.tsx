@@ -132,6 +132,7 @@ function App() {
     () => filter === "all" ? sessions : sessions.filter((session) => session.status === filter),
     [filter, sessions],
   );
+  const dataLabel = isLocalDemo ? "Demo data" : collectorHealth?.source_available === false ? "Last known" : "Live data";
   const activeSessions = visibleSessions.filter((session) => activeStatuses.has(session.status));
   const quietSessions = visibleSessions.filter((session) => !activeStatuses.has(session.status));
   const totalActiveCount = isLocalDemo ? activeSessions.length : filter === "all"
@@ -439,7 +440,8 @@ function App() {
         <DashboardPreferences value={preferences} onSave={updatePreferences} />
         <NotificationOverview demo={isLocalDemo} sessions={sessions} onOpenWatch={openWatch}
           onSettingsClose={() => setShowConnection(false)}
-          checkIn={<MacCheckIn receivedAt={isLocalDemo ? previewCheckInAt : collectorHealth?.received_at} />}
+          checkIn={<MacCheckIn receivedAt={isLocalDemo ? previewCheckInAt : collectorHealth?.received_at}
+            sourceAvailable={isLocalDemo ? undefined : collectorHealth?.source_available} />}
           collectorControls={<>
               <h2>Settings</h2>
               <p className="connection-detail">{workSwitch.label && <span title="Off pauses cloud sync and automatic alerts. Pending means confirmation is unavailable. Manual refresh remains available.">{workSwitch.label} · </span>}{isLocalDemo ? "Preview data (sample check-in)" : liveError ? "Dashboard refresh failed" : lastSyncAt ? `Dashboard refreshed ${relativeTime(lastSyncAt.toISOString()).toLowerCase()}` : "Waiting for first refresh"}</p>
@@ -463,7 +465,7 @@ function App() {
             <p className="collector-readiness" role="status">{isLocalDemo ? "Mac readiness is not measured in preview" : collectorHealthLabel(collectorHealth)}</p>
             <div><span className="detail-label">Source</span><strong>Mac lifecycle history and hooks</strong></div>
             <div><span className="detail-label">Transport</span><strong>Authenticated server ingestion</strong></div>
-            <div><span className="detail-label">Mode</span><strong>{isLocalDemo ? "Demo data" : "Live data"}</strong></div>
+            <div><span className="detail-label">Mode</span><strong>{dataLabel}</strong></div>
             <div><span className="detail-label">Phone access</span><strong>Observation only</strong></div>
             <p>
               The Mac sends conversation titles and lifecycle metadata to your configured server. Raw prompts, tool output, and diffs are not part of dashboard activity. Optional final-reply previews can contain sensitive information. A dashboard refresh does not prove the Mac observer is healthy. In-progress runs can be waiting for input; question detection remains unverified. Respond to questions and approvals on the Mac.
@@ -482,7 +484,7 @@ function App() {
           <div className="session-column">
             <div className="section-heading">
               <div><h2>Current work</h2></div>
-              <span className="demo-badge">{isLocalDemo ? "Demo data" : isRefreshing ? "Refreshing" : liveError ? "Connection error" : "Live data"}</span>
+              <span className="demo-badge">{isRefreshing ? "Refreshing" : liveError ? "Connection error" : dataLabel}</span>
             </div>
             <div className="filters" role="tablist" aria-label="Filter sessions">
               {filterOptions.map((option) => (
