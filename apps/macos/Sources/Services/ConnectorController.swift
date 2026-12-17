@@ -21,6 +21,40 @@ struct ConnectorEventDeduper {
     }
 }
 
+/// Take one baseline per monitoring session. Later scans may discover new runs,
+/// but must not trickle the rest of the startup history into the outbox.
+private struct StartupHistory {
+    var skipped = Set<String>()
+    var recent = Set<String>()
+
+    init(threads: [[String: Any]], histories: [String: [LocalSessionState]]) {
+        var candidates: [(session: String, timestamp: String, child: Bool)] = []
+        for thread in threads {
+            guard let id = thread["id"] as? String, let turns = histories[id] else { continue }
+            for (index, turn) in turns.enumerated() {
+                switch turn {
+                case .working, .unknown: continue
+                case .finished, .failed, .stale: break
+                }
+                guard let marker = turn.marker else { continue }
+                let session = turnSessionID(threadID: id, turnID: marker)
+                skipped.insert(session)
+                // Only the latest turn represents a dashboard row. Never date missing history as now.
+                guard index == 0, let timestamp = turn.occurredAt else { continue }
+                candidates.append((session, timestamp, thread["parentThreadId"] != nil))
+            }
+        }
+        // Projected timestamps use a common UTC format. Prefer main rows over grouped subtasks.
+        candidates.sort {
+            if $0.child != $1.child { return !$0.child }
+            if $0.timestamp != $1.timestamp { return $0.timestamp > $1.timestamp }
+            return $0.session < $1.session
+        }
+        recent = Set(candidates.prefix(10).map(\.session))
+        skipped.subtract(recent)
+    }
+}
+
 struct ConnectorHeartbeatThrottle {
     private var sentAt: [String: Date] = [:]
 
@@ -299,6 +333,9 @@ final class ConnectorController: ObservableObject {
     private var attentionRequestBuffer = AttentionRequestBuffer()
     private var attentionConfirmationTimers: [String: Timer] = [:]
     private var automaticReviewThreads = Set<String>()
+    private var startupHistory: StartupHistory?
+    private var collectingStartupEvents = false
+    private var startupUploads: [String: String] = [:]
     private var reportedEventKeys = ConnectorEventDeduper()
     private var queuedTitleRepairs = Set<String>()
     private var queuedRelationships = Set<String>()
@@ -307,13 +344,13 @@ final class ConnectorController: ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.handleHook(data) }
     }
 
-    init(diagnostics: DiagnosticHistory = DiagnosticHistory(), previewOnly: Bool = false,
+    init(diagnostics: DiagnosticHistory? = nil, previewOnly: Bool = false,
          codexHome: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex"),
          attentionStateStore: AttentionStateStore = AttentionStateStore(),
          confirmationDelay: TimeInterval = attentionConfirmationDelay,
          questionAlertsEnabled: Bool = watchrPreferences.bool(forKey: "questionAlertsEnabled"),
          eventSink: (([String: Any]) -> Void)? = nil) {
-        self.diagnostics = diagnostics
+        self.diagnostics = diagnostics ?? DiagnosticHistory(inMemory: previewOnly)
         self.previewOnly = previewOnly
         self.threadStore = CodexThreadStore(codexHome: codexHome)
         self.turnStateStore = CodexTurnStateStore(codexHome: codexHome)
@@ -382,9 +419,7 @@ final class ConnectorController: ObservableObject {
         matchedThreadCount = 0
         sentEventCount = 0
         contexts.removeAll()
-        reportedEventKeys = ConnectorEventDeduper()
-        heartbeatThrottle.reset()
-        requestScan()
+        reconcileStartup()
         restartTimer()
     }
 
@@ -569,9 +604,16 @@ final class ConnectorController: ObservableObject {
         }
         restartTimer()
         startAppServer()
+        reconcileStartup()
+        return true
+    }
+
+    private func reconcileStartup() {
+        startupHistory = nil
+        startupUploads.removeAll()
+        reportedEventKeys = ConnectorEventDeduper()
         heartbeatThrottle.reset()
         requestScan()
-        return true
     }
 
     func saveToken() {
@@ -702,6 +744,12 @@ final class ConnectorController: ObservableObject {
             histories = [:]
             historyFailure = failure
         }
+        if startupHistory == nil, inventoryFailure == nil, historyFailure == nil,
+           cachedThreads.isEmpty || !histories.isEmpty {
+            startupHistory = StartupHistory(threads: cachedThreads, histories: histories)
+            collectingStartupEvents = true
+        }
+        defer { collectingStartupEvents = false }
         let projected = histories.compactMapValues { $0.first }
         matchedThreadCount = 0
         for thread in cachedThreads {
@@ -867,6 +915,8 @@ final class ConnectorController: ObservableObject {
         guard let status = connectorStatus(threadType: statusInfo?["type"] as? String, localState: localState) else { return }
 
         matchedThreadCount += 1
+        if let marker = localState.marker, status != "working",
+           startupHistory?.skipped.contains(turnSessionID(threadID: id, turnID: marker)) == true { return }
         switch localState {
         case let .working(marker, occurredAt):
             // The inProgress row alone cannot clear attention; same-turn Bash progress can.
@@ -1065,6 +1115,11 @@ final class ConnectorController: ObservableObject {
         if let parent = context.parentThreadId ?? hookParent,
            UUID(uuidString: parent) != nil, UUID(uuidString: threadID) != nil,
            parent.lowercased() != threadID.lowercased() { event["parentThreadId"] = parent.lowercased() }
+        // Recovered terminal events are timeline-only, including retries and title repairs.
+        if startupHistory?.recent.contains(resolvedSessionID) == true, ["finished", "failed", "stale"].contains(status) {
+            event["notificationEligible"] = false
+            event["observedAt"] = occurredAt
+        }
         // Reuse the lifecycle identity to repair metadata without another completion alert.
         if metadataUpdate { event["notificationEligible"] = false }
         if status == "finished", supersededCompletionSessions.contains(resolvedSessionID) {
@@ -1266,6 +1321,9 @@ final class ConnectorController: ObservableObject {
         if let eventSink { eventSink(event); return true }
         do {
             try outbox.enqueue(id: eventID, body: body)
+            if collectingStartupEvents, let thread = event["threadId"] as? String {
+                startupUploads[eventID] = thread
+            }
             diagnostics.success(.localQueue, queued: pendingEventCount)
             drainOutbox()
             return true
@@ -1285,7 +1343,8 @@ final class ConnectorController: ObservableObject {
         drainingOutbox = true
         Task {
             defer { drainingOutbox = false }
-            let result = await deliverBatch(outbox: outbox, shouldContinue: { self.isRunning && self.workLease.allowsWork() }, diagnostics: diagnostics, attempts: deliveryAttempts) { body in
+            let verified = startupUploads.filter { !internalReviewThreads.contains($0.value) }
+            let result = await deliverBatch(outbox: outbox, startupIDs: Set(verified.keys), shouldContinue: { self.isRunning && self.workLease.allowsWork() }, diagnostics: diagnostics, attempts: deliveryAttempts) { body in
                 var request = URLRequest(url: url, timeoutInterval: 15)
                 request.httpMethod = "POST"
                 request.httpBody = body
@@ -1295,6 +1354,7 @@ final class ConnectorController: ObservableObject {
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 return http.statusCode
             }
+            if result.pending == 0 && result.error == nil { startupUploads.removeAll() }
             sentEventCount += result.sent
             pendingEventCount = result.pending
             lastError = result.error

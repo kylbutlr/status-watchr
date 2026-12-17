@@ -37,6 +37,30 @@ final class EventDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testVerifiedStartupBypassesBacklogWhileExclusionsStillGateOldActivity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outbox = EventOutbox(directory: directory)
+        for n in 1...51 {
+            try outbox.enqueue(id: "old-\(n)", body: fixture(id: "old-\(n)"))
+        }
+        try outbox.enqueue(id: "codex-exclusion-test", body: fixture(id: "exclusion"))
+        try outbox.enqueue(id: "running", body: fixture(id: "running"))
+        try outbox.enqueue(id: "recent", body: fixture(id: "recent"))
+        var sent: [String] = []
+        let result = await deliverBatch(outbox: outbox, startupIDs: ["running", "recent"], shouldContinue: { true }) { body in
+            let event = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+            let id = try XCTUnwrap(event["eventId"])
+            sent.append(id)
+            return id == "exclusion" ? 400 : 202
+        }
+        XCTAssertEqual(Set(sent.prefix(2)), ["running", "recent"])
+        XCTAssertEqual(sent.last, "exclusion")
+        XCTAssertEqual(result.pending, 52)
+        XCTAssertEqual(result.sent, 2)
+    }
+
+    @MainActor
     func testBadEventCannotBlockHealthyEventAndIsRetained() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

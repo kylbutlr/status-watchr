@@ -3,6 +3,19 @@ import SQLite3
 @testable import StatusWatchr
 
 final class DiagnosticHistoryTests: XCTestCase {
+    @MainActor func testInMemoryPreviewCannotWriteToTheInstalledDiagnosticLog() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let installed = DiagnosticHistory(directory: directory)
+        installed.record(.delivery, category: .offline)
+        let original = try Data(contentsOf: installed.file)
+        let preview = DiagnosticHistory(directory: directory, inMemory: true)
+        XCTAssertTrue(preview.entries.isEmpty)
+        preview.record(.localSource, category: .turnHistoryQueryFailed)
+        preview.flush()
+        XCTAssertEqual(try Data(contentsOf: installed.file), original)
+    }
+
     @MainActor
     func testAttentionTransitionsPersistWithoutConversationDetails() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

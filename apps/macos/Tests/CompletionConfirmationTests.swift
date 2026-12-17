@@ -150,9 +150,14 @@ final class CompletionConfirmationTests: XCTestCase {
         var events: [[String: Any]] = []
         let controller = ConnectorController(previewOnly: true, codexHome: directory, eventSink: { events.append($0) })
         let verify = try setup(directory, controller)
+        // Exercise live notification eligibility, independent of the quiet startup snapshot.
+        let history = directory.appendingPathComponent("thread_history_1.sqlite")
+        try execute(history, "UPDATE thread_turns SET status='inProgress', completed_at=NULL WHERE thread_id='child';")
         controller.start()
         defer { controller.stop() }
         afterStart(controller)
+        try execute(history, "UPDATE thread_turns SET status='completed', completed_at=12 WHERE thread_id='child';")
+        controller.scheduledLocalScan()
         controller.confirmPendingCompletions(now: Date().addingTimeInterval(5))
         XCTAssertFalse(events.filter { $0["threadId"] as? String == "child" && $0["status"] as? String == "finished" }.isEmpty)
         verify(events)
