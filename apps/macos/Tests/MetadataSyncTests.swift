@@ -219,4 +219,107 @@ final class MetadataSyncTests: XCTestCase {
             XCTAssertEqual(try queue.pending().count, 2, scenario)
         }
     }
+
+    @MainActor func testColdStartUsesSevenRequestsForTwentyFiveReportsAndZeroOnRestart() async throws {
+        let queue = temporaryQueue()
+        let reviews = Set((1...8517).map(id))
+        let sync = MetadataSync(outbox: queue, destination: server)
+        try sync.reconcile(reviews: reviews, relationships: [], titles: [])
+        var requests = [Int]()
+        let result = await deliverBatch(outbox: queue, metadata: sync, shouldContinue: { true }, sendGroup: { data in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: [[String: Any]]])
+            let events = try XCTUnwrap(payload["events"])
+            XCTAssertLessThanOrEqual(data.count, 65_536)
+            requests.append(events.count)
+            let results = events.map { ["eventId": $0["eventId"]!, "status": 202] as [String: Any] }
+            return (202, try JSONSerialization.data(withJSONObject: ["results": results]))
+        }) { _ in requests.append(1); return 202 }
+        XCTAssertEqual(requests, [4, 4, 4, 4, 4, 4, 1])
+        XCTAssertEqual(result.sent, 25)
+        XCTAssertEqual(result.pending, 0)
+        let restarted = MetadataSync(outbox: queue, destination: server)
+        try restarted.reconcile(reviews: reviews, relationships: [], titles: [])
+        XCTAssertTrue(try queue.pending().isEmpty)
+    }
+
+    @MainActor func testCutoffMidBatchAcknowledgesOnlyCommittedPrefix() async throws {
+        let queue = temporaryQueue()
+        let start = Date()
+        for i in 0..<4 {
+            try queue.enqueue(id: "e\(i)", body: Data("{\"eventId\":\"e\(i)\",\"title\":\"item\"}".utf8),
+                              now: start.addingTimeInterval(Double(i)))
+        }
+        let result = await deliverBatch(outbox: queue, shouldContinue: { true }, sendGroup: { _ in
+            (202, Data(#"{"results":[{"eventId":"e0","status":202},{"eventId":"e1","status":503}]}"#.utf8))
+        }) { _ in XCTFail(); return 202 }
+        XCTAssertEqual(result.sent, 1)
+        XCTAssertEqual(result.pending, 3)
+        XCTAssertEqual(try queue.pending().map(\.lastPathComponent), ["e1.json", "e2.json", "e3.json"])
+    }
+
+    @MainActor func testGroupedExclusionFailureBlocksHistoryAndSavesOnlyAcceptedReceipts() async throws {
+        let queue = temporaryQueue()
+        let sync = MetadataSync(outbox: queue, destination: server)
+        let reviews = Set((1...801).map(id))
+        try sync.reconcile(reviews: reviews, relationships: [], titles: [])
+        try queue.enqueue(id: "history", body: Data(#"{"eventId":"history","title":"old"}"#.utf8))
+        var accepted = Set<String>()
+        let result = await deliverBatch(outbox: queue, metadata: sync, shouldContinue: { true }, sendGroup: { data in
+            let batch = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: [[String: Any]]])
+            let rows = try XCTUnwrap(batch["events"])
+            XCTAssertEqual(rows.count, 3)
+            XCTAssertLessThanOrEqual(data.count, 65_536)
+            accepted = Set(try XCTUnwrap(rows[0]["excludedThreadIds"] as? [String]))
+            let reply = rows.prefix(2).enumerated().map { index, row in
+                ["eventId": row["eventId"]!, "status": index == 0 ? 202 : 400] as [String: Any]
+            }
+            return (202, try JSONSerialization.data(withJSONObject: ["results": reply]))
+        }) { _ in XCTFail("History must wait"); return 202 }
+        XCTAssertEqual(result.sent, 1)
+        XCTAssertEqual(result.pending, 3)
+        XCTAssertNotNil(result.error)
+        let restart = MetadataSync(outbox: queue, destination: server)
+        try restart.reconcile(reviews: reviews, relationships: [], titles: [])
+        var remaining = Set<String>()
+        let retry = await deliverBatch(outbox: queue, metadata: restart, shouldContinue: { true }) { data in
+            let row = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            if let ids = row["excludedThreadIds"] as? [String] { remaining.formUnion(ids) }
+            else { XCTAssertEqual(remaining, reviews.subtracting(accepted)) }
+            return 202
+        }
+        XCTAssertEqual(retry.pending, 0)
+        XCTAssertEqual(remaining, reviews.subtracting(accepted))
+    }
+
+    @MainActor func testGroupedUploadsRespectStopAndKeepReplacementsAndFailures() async throws {
+        let queue = temporaryQueue()
+        let start = Date()
+        for i in 0..<9 {
+            try queue.enqueue(id: "e\(i)", body: Data("{\"eventId\":\"e\(i)\",\"title\":\"old\"}".utf8),
+                              now: start.addingTimeInterval(Double(i)))
+        }
+        var active = true
+        let result = await deliverBatch(outbox: queue, shouldContinue: { active }, sendGroup: { data in
+            let batch = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: [[String: String]]])
+            let ids = try XCTUnwrap(batch["events"]).compactMap { $0["eventId"] }
+            XCTAssertEqual(ids, ["e0", "e1", "e2", "e3"])
+            active = false
+            try queue.enqueue(id: "e2", body: Data(#"{"eventId":"e2","title":"new"}"#.utf8))
+            let reply = ids.map { ["eventId": $0, "status": $0 == "e1" ? 400 : 202] as [String: Any] }
+            return (202, try JSONSerialization.data(withJSONObject: ["results": reply]))
+        }) { _ in XCTFail("Off must block the next request"); return 202 }
+        XCTAssertEqual(result.sent, 3)
+        XCTAssertEqual(result.pending, 7)
+        XCTAssertEqual(Set(try queue.pending().map { $0.lastPathComponent }), ["e1.json","e2.json","e4.json","e5.json","e6.json","e7.json","e8.json"])
+        for reply in ["{}", #"{"results":[{"eventId":"other","status":202}]}"#] {
+            let bad = await deliverBatch(outbox: queue, shouldContinue: { true }, sendGroup: { _ in
+                (202, Data(reply.utf8))
+            }) { _ in XCTFail(); return 202 }
+            XCTAssertEqual(bad.sent, 0)
+            XCTAssertEqual(bad.pending, 7)
+        }
+        let denied = await deliverBatch(outbox: queue, shouldContinue: { true }, sendGroup: { _ in (503, Data()) }) { _ in XCTFail(); return 202 }
+        XCTAssertEqual(denied.pending, 7)
+        XCTAssertEqual(denied.sent, 0)
+    }
 }

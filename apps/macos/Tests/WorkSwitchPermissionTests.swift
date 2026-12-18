@@ -99,4 +99,45 @@ final class WorkSwitchPermissionTests: XCTestCase {
         let resumed = await deliverBatch(outbox: outbox, shouldContinue: { lease.allowsWork() }) { _ in sends += 1; return 202 }
         XCTAssertEqual(sends, 1); XCTAssertEqual(resumed.pending, 0)
     }
+
+    func testUploadRenewsOnlyCurrentActivePermissionAndPreservesDeadline() throws {
+        let start = Date(timeIntervalSince1970: 500)
+        let on = WorkSwitchPermission(configured: true, state: "active", revision: 9, leaseSeconds: 60)
+        let read = PermissionRead(wall: start.addingTimeInterval(20), uptime: 120)
+        var lease = WorkSwitchLease()
+        lease.accept(on, elapsed: 0, now: start, uptime: 100)
+        let epoch = lease.epoch
+        let delay = lease.renew(on, started: read, epoch: epoch, now: start.addingTimeInterval(23), uptime: 122)
+        XCTAssertEqual(delay, 27)
+        XCTAssertTrue(lease.allowsWork(now: start.addingTimeInterval(75), uptime: 175))
+        XCTAssertFalse(lease.allowsWork(now: start.addingTimeInterval(80), uptime: 180))
+        XCTAssertNil(lease.renew(on, started: read, epoch: epoch, now: start.addingTimeInterval(25), uptime: 125))
+        let next = PermissionRead(wall: start.addingTimeInterval(26), uptime: 126)
+        let cutoff = WorkSwitchPermission(configured: true, state: "active", revision: 9, leaseSeconds: 4)
+        XCTAssertEqual(lease.renew(cutoff, started: next, epoch: epoch, now: start.addingTimeInterval(27), uptime: 128), 2)
+        XCTAssertFalse(lease.allowsWork(now: start.addingTimeInterval(30), uptime: 130))
+    }
+
+    func testLateUploadCannotUndoOffFailureOrNewerRead() {
+        let date = Date(timeIntervalSince1970: 500)
+        let read = PermissionRead(wall: date, uptime: 100)
+        let on = WorkSwitchPermission(configured: true, state: "active", revision: 7, leaseSeconds: 60)
+        var lease = WorkSwitchLease()
+        let old = lease.epoch
+        lease.accept(on, elapsed: 0, now: date, uptime: 100)
+        lease.fenceUploads()
+        XCTAssertNil(lease.renew(on, started: read, epoch: old, now: date, uptime: 101))
+        XCTAssertNil(lease.renew(on, started: read, epoch: lease.epoch, now: date, uptime: 130))
+        let newer = WorkSwitchPermission(configured: true, state: "active", revision: 9, leaseSeconds: 60)
+        XCTAssertNil(lease.renew(newer, started: read, epoch: lease.epoch, now: date, uptime: 101))
+        lease.invalidate()
+        XCTAssertNil(lease.renew(on, started: read, epoch: lease.epoch, now: date, uptime: 101))
+        let off = WorkSwitchPermission(configured: true, state: "standby", revision: 8, leaseSeconds: 0)
+        lease.accept(off, elapsed: 0, now: date, uptime: 100)
+        XCTAssertNil(lease.renew(on, started: read, epoch: old, now: date, uptime: 101))
+        XCTAssertTrue(lease.isConfirmedStandby(now: date, uptime: 101))
+        lease.accept(newer, elapsed: 0, now: date, uptime: 101)
+        XCTAssertNil(lease.renew(on, started: read, epoch: old, now: date, uptime: 102))
+        XCTAssertTrue(lease.allowsWork(now: date, uptime: 102))
+    }
 }

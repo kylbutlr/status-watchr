@@ -16,6 +16,19 @@ struct WorkSwitchPermission: Decodable {
     }
 }
 
+/// The control timer is anchored to the start of verification, never the response.
+struct PermissionRead {
+    let wall: Date
+    let uptime: TimeInterval
+    init(wall: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.wall = wall
+        self.uptime = uptime
+    }
+    func elapsed(now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Double {
+        max(0, now.timeIntervalSince(wall), uptime - self.uptime)
+    }
+}
+
 struct WorkSwitchLease {
     private var permission: WorkSwitchPermission?
     private var expiresAt = -Double.infinity
@@ -46,5 +59,23 @@ struct WorkSwitchLease {
         expiresAt = now.timeIntervalSince1970 + remaining
         expiresUptime = uptime + remaining
     }
-    mutating func invalidate() { permission = nil; expiresAt = -.infinity; expiresUptime = -.infinity }
+    /// Uploads can only renew an unexpired, independently authenticated active revision.
+    /// A direct read, a failure or a switch invalidation fences out all older replies.
+    private(set) var epoch = 0
+    private var latestUpload = -Double.infinity
+    mutating func fenceUploads() { epoch += 1; latestUpload = -.infinity }
+
+    mutating func renew(_ next: WorkSwitchPermission, started: PermissionRead, epoch: Int,
+                        now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Double? {
+        let age = started.elapsed(now: now, uptime: uptime)
+        guard epoch == self.epoch, started.uptime > latestUpload, age < 30,
+              allowsWork(now: now, uptime: uptime), next.valid, next.state == "active",
+              next.configured == permission?.configured, next.revision == permission?.revision,
+              next.leaseSeconds > age else { return nil }
+        latestUpload = started.uptime
+        accept(next, elapsed: age, now: now, uptime: uptime)
+        return min(30, next.leaseSeconds) - age
+    }
+
+    mutating func invalidate() { fenceUploads(); permission = nil; expiresAt = -.infinity; expiresUptime = -.infinity }
 }

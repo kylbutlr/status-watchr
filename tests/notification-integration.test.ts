@@ -53,6 +53,66 @@ afterAll(async () => { await db.close(); vi.unstubAllEnvs(); });
 describe("private ingestion and notifications with embedded PostgreSQL", () => {
   const wakeStore = () => getStore({ name: 'watchr-notification-wakes-v1' });
 
+  const batch = (events: unknown[]) => handler(request("/events", "POST", { events },
+    { authorization: "Bearer ingest-test", "x-watchr-batch": "1" }));
+
+  it("checks permission once per batch and returns ordered individual receipts, including on replay", async () => {
+    const originalURL = process.env.APP_SWITCHR_URL, originalToken = process.env.APP_SWITCHR_READER_TOKEN;
+    vi.stubEnv("APP_SWITCHR_URL", "https://switchr.test/api/work-state");
+    vi.stubEnv("APP_SWITCHR_READER_TOKEN", "reader");
+    const read = vi.fn(async () => Response.json({ state: "active", revision: 12, leaseSeconds: 40 }));
+    vi.stubGlobal("fetch", read);
+    try {
+      const items = [event(), event({ eventId: "bad", status: "invalid" }), event({ eventId: "second" })];
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const response = await batch(items);
+        expect(response.status).toBe(202);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(JSON.parse(response.headers.get("x-watchr-permission")!)).toMatchObject({ revision: 12, state: "active", configured: true });
+        expect(read).toHaveBeenCalledTimes(attempt);
+        expect(await response.json()).toEqual({ results: [
+          { eventId: "event", status: 202 }, { eventId: "bad", status: 400 }, { eventId: "second", status: 202 },
+        ] });
+      }
+      expect((await db.query("select id from agent_events")).rows).toHaveLength(2);
+      expect((await db.query("select id from notification_deliveries")).rows).toHaveLength(1);
+      read.mockImplementation(async () => Response.json({ state: "standby", revision: 13, leaseSeconds: 0 }));
+      const denied = await batch([event({ eventId: "late" }), event({ eventId: "later" })]);
+      expect(denied.status).toBe(503);
+      expect(denied.headers.has("x-watchr-permission")).toBe(false);
+      expect(denied.headers.get("x-watchr-paused")).toBe("1");
+      expect((await db.query("select id from agent_events")).rows).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.stubEnv("APP_SWITCHR_URL", originalURL);
+      vi.stubEnv("APP_SWITCHR_READER_TOKEN", originalToken);
+    }
+  });
+
+  it("rejects ambiguous or oversized batches and gates history behind exclusions", async () => {
+    for (const items of [[], [event()], [event(), event()], [event(), event({ eventId: "b", title: "x".repeat(16384) })],
+      Array.from({ length: 5 }, (_, i) => event({ eventId: String(i) }))]) {
+      expect((await batch(items)).status).toBe(400);
+    }
+    const response = await batch([event({ eventId: "exclusion", eventType: "local/threads/excluded" }), event()]);
+    expect(await response.json()).toEqual({ results: [{ eventId: "exclusion", status: 400 }] });
+    expect((await db.query("select id from agent_events")).rows).toHaveLength(0);
+  });
+
+  it("accepts bounded metadata groups and returns fresh permission on single uploads and health", async () => {
+    const reports = [0, 1, 2, 3].map(n => ({
+      sessionId: "meta", eventId: "report-" + n, eventType: "local/threads/excluded", title: "Metadata", status: "stale",
+      excludedThreadIds: Array.from({ length: 350 }, (_, i) => "00000000-0000-4000-8000-" + String(n * 350 + i).padStart(12, "0")),
+    }));
+    expect((await (await batch(reports)).json()).results).toEqual(reports.map(({ eventId }) => ({ eventId, status: 202 })));
+    expect((await db.query("select thread_id from internal_review_threads")).rows).toHaveLength(1400);
+    const health = await handler(request("/collector", "POST", { sourceAvailable: true, hookTrust: "trusted", queued: 0 }, { authorization: "Bearer ingest-test" }));
+    for (const response of [health, await ingest(event())]) {
+      expect(response.status).toBe(202);
+      expect(JSON.parse(response.headers.get("x-watchr-permission")!)).toMatchObject({ state: "active", configured: false });
+    }
+  });
+
   it('does not accept a notification-producing event without durable retry intent', async () => {
     blobFailure.writes = true;
     expect((await ingest(event())).status).toBe(400);

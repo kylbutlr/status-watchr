@@ -1,4 +1,4 @@
-import { workPermission, automaticWorkAllowed } from "./lib/work-switch.js";
+import { workPermission } from "./lib/work-switch.js";
 import { neon } from "@neondatabase/serverless";
 import { notificationAPI } from "./lib/notification-api.js";
 import { notificationIdentity, drainNotifications } from "./lib/notifications.js";
@@ -71,10 +71,10 @@ function requiredString(value: unknown, field: string) {
   return value.trim();
 }
 
-async function readJson(request: Request) {
-  if (Number(request.headers.get("content-length")) > 16_384) throw new Error("Request too large");
+async function readJson(request: Request, limit = 16_384) {
+  if (Number(request.headers.get("content-length")) > limit) throw new Error("Request too large");
   const raw = await request.text();
-  if (raw.length > 16_384) throw new Error("Request too large");
+  if (Buffer.byteLength(raw) > limit) throw new Error("Request too large");
   const value = JSON.parse(raw);
   if (!isRecord(value)) throw new Error("JSON object required");
   return value;
@@ -99,12 +99,20 @@ async function route(request: Request, { database: openDatabase = database, hasS
   const path = requestUrl.pathname.replace(/^\/api/, "") || "/health";
   if (path === "/work-state" && request.method === "GET") {
     if (!hasSession(request) && !hasValidIngestToken(request)) return json({ error: "Authentication required" }, 401);
-    return json(await workPermission());
+    return json(await workPermission(), 200, { "x-watchr-batch": "1" });
   }
+  const uploadHeaders: Record<string, string> = {};
+  let uploadDeadline = 0;
   // Reject unacknowledged automatic uploads before opening Neon. The native outbox retains them.
   if ((path === "/events" || path === "/collector") && request.method === "POST") {
     if (!hasValidIngestToken(request)) return json({ error: "Ingestion authentication required" }, 401);
-    if (!await automaticWorkAllowed()) return json({ error: "Automatic work paused by App Switchr" }, 503, { "retry-after": "30" });
+    const permission = await workPermission();
+    if (permission.state !== "active" || permission.leaseSeconds <= 0) {
+      return json({ error: "Automatic work paused by App Switchr" }, 503, { "retry-after": "30", "x-watchr-paused": "1" });
+    }
+    // Native clients subtract the full request duration, including ingestion.
+    uploadDeadline = performance.now() + permission.leaseSeconds * 1000;
+    uploadHeaders["x-watchr-permission"] = JSON.stringify(permission);
   }
   if (path === "/health" && request.method === "GET") {
     return json({ ok: true, service: "status-watchr", databaseConfigured, passwordConfigured: isPasswordConfigured() });
@@ -136,7 +144,7 @@ async function route(request: Request, { database: openDatabase = database, hasS
     if (typeof body.sourceAvailable !== "boolean" || !["trusted", "untrusted", "unknown"].includes(String(body.hookTrust)) ||
         !Number.isInteger(body.queued) || Number(body.queued) < 0 || Number(body.queued) > 5000) return json({ error: "Invalid collector health" }, 400);
     await saveCollectorHealth(body);
-    return json({ accepted: true }, 202);
+    return json({ accepted: true }, 202, uploadHeaders);
   }
 
   if (path === "/collector" && request.method === "GET") {
@@ -331,9 +339,43 @@ async function route(request: Request, { database: openDatabase = database, hasS
   }
 
   if (path === "/events" && request.method === "POST") {
-    if (!hasValidIngestToken(request)) return json({ error: "Ingestion authentication required" }, 401);
+    const batch = request.headers.get("x-watchr-batch") === "1";
+    let payload: JsonRecord;
+    try { payload = await readJson(request, batch ? 65_536 : 16_384); }
+    catch { return json({ error: "Invalid event payload" }, 400); }
+    if (!batch) {
+      const response = await ingestOne(sql, payload);
+      if (response.ok) response.headers.set("x-watchr-permission", uploadHeaders["x-watchr-permission"]);
+      return response;
+    }
+
+    const events = payload.events;
+    if (!Array.isArray(events) || events.length < 2 || events.length > 4 || Object.keys(payload).length !== 1 ||
+        events.some(item => !isRecord(item) || typeof item.eventId !== "string" ||
+          !/^[A-Za-z0-9_:/.-]{1,250}$/.test(item.eventId) || Buffer.byteLength(JSON.stringify(item)) > 16_384) ||
+        new Set(events.map(item => item.eventId)).size !== events.length) {
+      return json({ error: "Invalid event batch" }, 400);
+    }
+    // A single in-flight upload. Preserve ordering and stop at an exclusion failure.
+    const results = [];
+    for (const item of events) {
+      if (performance.now() >= uploadDeadline) {
+        // The earlier items already committed. Keep the remainder in the native queue.
+        results.push({ eventId: item.eventId, status: 503 });
+        return json({ results }, 202, { "x-watchr-paused": "1" });
+      }
+      const response = await ingestOne(sql, item);
+      results.push({ eventId: item.eventId, status: response.status });
+      if (!response.ok && item.eventType === "local/threads/excluded") break;
+    }
+    return json({ results }, 202, uploadHeaders);
+  }
+
+  return json({ error: "Not found" }, 404);
+
+  async function ingestOne(sql: NonNullable<ReturnType<typeof database>>, input: JsonRecord) {
     try {
-      const body = normalizedIngestEvent(await readJson(request));
+      const body = normalizedIngestEvent(input);
       // Renew only near the 37-day retention boundary. Leave enough time for
       // a seven-day Mac receipt without invalidating the feed on ordinary retries.
       if (body.eventType === 'local/threads/relationships') {
@@ -478,6 +520,4 @@ async function route(request: Request, { database: openDatabase = database, hasS
       return json({ error: "Event rejected or storage unavailable" }, 400);
     }
   }
-
-  return json({ error: "Not found" }, 404);
 }

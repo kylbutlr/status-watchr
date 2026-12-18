@@ -26,7 +26,7 @@ Migration 007 adds an ID-only `internal_review_threads` registry. Reports are id
 
 Already stored session/event history and watch preferences are not deleted by classification. Existing 30-day activity retention still applies. Unsent review notification jobs are canceled atomically with classification, and the dispatcher independently checks exclusions before sending. Exclusion IDs can expire after 37 days only when no corresponding session remains. The Mac's metadata database and review threads are never modified.
 
-The API renews an unchanged exclusion or parent link only when its stored report is older than 28 days. This prevents a seven-day receipt from masking expiration at 37 days. Changed parent links still update immediately. Title and relationship reports retain their 100-row limits and the request body limit remains 16 KiB.
+The API renews an unchanged exclusion or parent link only when its stored report is older than 28 days. This prevents a seven-day receipt from masking expiration at 37 days. Changed parent links still update immediately. Title and relationship reports retain their 100-row limits and each report remains limited to 16 KiB. The [grouped upload protocol](app-switchr.md#macos-107-upload-behavior) carries up to four reports in a 64 KiB request.
 
 ## Rollout
 
