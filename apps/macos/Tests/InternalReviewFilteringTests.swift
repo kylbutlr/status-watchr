@@ -70,7 +70,7 @@ final class InternalReviewFilteringTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let outbox = EventOutbox(directory: directory)
-        let ids = Set((1...101).map { String(format: "00000000-0000-4000-8000-%012d", $0) })
+        let ids = Set((1...351).map { String(format: "00000000-0000-4000-8000-%012d", $0) })
         let reports = internalReviewExclusionEvents(ids: ids)
         XCTAssertEqual(reports.count, 2)
         try outbox.enqueue(id: "older-activity", body: Data("{\"title\":\"Guardian review\",\"eventType\":\"local/task/completed\"}".utf8), now: Date())

@@ -47,7 +47,7 @@ export function normalizedIngestEvent(input: Record<string, unknown>, now = Date
   } else if (input.threadTitles !== undefined) { throw new Error('Unexpected thread titles'); }
   if (input.eventType === "local/threads/excluded") {
     if (input.status !== "stale" || input.threadId != null || input.turnId != null || input.replyPreview !== undefined || input.attentionId != null ||
-        !Array.isArray(input.excludedThreadIds) || input.excludedThreadIds.length < 1 || input.excludedThreadIds.length > 100 ||
+        !Array.isArray(input.excludedThreadIds) || input.excludedThreadIds.length < 1 || input.excludedThreadIds.length > 350 ||
         input.excludedThreadIds.some(id => typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) throw new Error("Invalid thread exclusions");
     result.excludedThreadIds = [...new Set(input.excludedThreadIds.map(id => String(id).toLowerCase()))];
   } else if (input.excludedThreadIds !== undefined) {

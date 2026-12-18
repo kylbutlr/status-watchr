@@ -319,11 +319,34 @@ describe("private ingestion and notifications with embedded PostgreSQL", () => {
     expect(send.mock.calls[0][2]).toBe('finished');
     expect((await db.query('select id from notification_deliveries where thread_id = $1', [review])).rows).toHaveLength(0);
   });
+  it('accepts 350 review IDs within the body limit and refreshes aging metadata without replaying activity', async () => {
+    const ids = Array.from({ length: 350 }, (_, index) => '00000000-0000-4000-8000-' + String(index).padStart(12, '0'));
+    const report = event({ sessionId: 'internal-reviews', threadId: null, turnId: null, eventId: 'exclude-reviews', eventType: 'local/threads/excluded', status: 'stale', excludedThreadIds: ids });
+    expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThan(16_384);
+    expect((await ingest(report)).status).toBe(202);
+    expect((await db.query('select * from internal_review_threads')).rows).toHaveLength(350);
+    const links = event({ threadId: null, turnId: null, eventType: 'local/threads/relationships', status: 'stale',
+      threadRelationships: [{ threadId: 'aaaaaaaa-0000-4000-8000-000000000001', parentThreadId: 'aaaaaaaa-0000-4000-8000-000000000002' }] });
+    expect((await ingest(links)).status).toBe(202);
+    // Repeated reports should leave fresh timestamps (and the dashboard revision) alone.
+    await db.exec("update internal_review_threads set reported_at = now() - interval '8 days'; update conversation_relationships set reported_at = now() - interval '8 days'");
+    expect((await ingest(report)).status).toBe(202);
+    expect((await ingest(links)).status).toBe(202);
+    expect((await db.query("select * from internal_review_threads where reported_at < now() - interval '7 days'")).rows).toHaveLength(350);
+    expect((await db.query("select * from conversation_relationships where reported_at < now() - interval '7 days'")).rows).toHaveLength(1);
+    await db.exec("update internal_review_threads set reported_at = now() - interval '36 days'; update conversation_relationships set reported_at = now() - interval '36 days'");
+    expect((await ingest(report)).status).toBe(202);
+    expect((await ingest(links)).status).toBe(202);
+    expect((await db.query("select * from internal_review_threads where reported_at > now() - interval '1 hour'")).rows).toHaveLength(350);
+    expect((await db.query("select * from conversation_relationships where reported_at > now() - interval '1 hour'")).rows).toHaveLength(1);
+    expect((await db.query('select * from agent_events')).rows).toHaveLength(0);
+    expect((await db.query('select * from notification_deliveries')).rows).toHaveLength(0);
+  });
   it('requires authenticated, bounded ID-only exclusion reports', async () => {
     const ids = ['00000000-0000-4000-8000-000000000001'];
     const report = event({ threadId: null, turnId: null, eventType: 'local/threads/excluded', status: 'stale', excludedThreadIds: ids });
     expect((await handler(request('/events', 'POST', report, { authorization: '' }))).status).toBe(401);
-    for (const patch of [{ excludedThreadIds: [] }, { excludedThreadIds: ['not-a-uuid'] }, { excludedThreadIds: Array(101).fill(ids[0]) }, { excludedThreadIds: ids, eventType: 'local/task/completed' }, { prompt: 'SECRET' }]) {
+    for (const patch of [{ excludedThreadIds: [] }, { excludedThreadIds: ['not-a-uuid'] }, { excludedThreadIds: Array(351).fill(ids[0]) }, { excludedThreadIds: ids, eventType: 'local/task/completed' }, { prompt: 'SECRET' }]) {
       expect((await ingest({ ...report, ...patch })).status).toBe(400);
     }
     expect((await db.query('select * from internal_review_threads')).rows).toHaveLength(0);
