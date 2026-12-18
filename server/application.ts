@@ -21,8 +21,9 @@ export function application({ origin, assets, api }: Options) {
         if (!['GET', 'HEAD'].includes(method) && !ingest && req.headers.origin !== origin) { res.writeHead(403); res.end('Same-origin request required.'); return; }
         let body: Buffer | undefined;
         if (!['GET', 'HEAD'].includes(method)) {
+          const limit = url.pathname === '/api/events' && method === 'POST' && req.headers['x-watchr-batch'] === '1' ? 65_536 : 16_384;
           const chunks: Buffer[] = []; let size = 0;
-          for await (const chunk of req) { size += chunk.length; if (size > 16_384) { res.writeHead(413); res.end('Request too large.'); return; } chunks.push(Buffer.from(chunk)); }
+          for await (const chunk of req) { size += chunk.length; if (size > limit) { res.writeHead(413); res.end('Request too large.'); return; } chunks.push(Buffer.from(chunk)); }
           body = Buffer.concat(chunks);
         }
         const headers = new Headers();

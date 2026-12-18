@@ -257,6 +257,7 @@ final class ConnectorController: ObservableObject {
     private var workLease = WorkSwitchLease()
     private var standbyPoll = StandbyPoll()
     private var workTimer: Timer?
+    private var supportsBatches = false
     private var checkingWork = false
     private var workCheckAgain = false
     private var workGeneration = 0
@@ -411,15 +412,38 @@ final class ConnectorController: ObservableObject {
         }
 
         beginMonitoring()
-        workTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        Task { await checkWorkPermission() }
+        startAppServer()
+    }
+
+    private func scheduleWorkCheck(after delay: TimeInterval = 30) {
+        guard isRunning, !previewOnly else { return }
+        workTimer?.invalidate()
+        workTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.workLease.isConfirmedStandby(), self.standbyPoll.deferPeriodicRead() { return }
+                guard let self, self.isRunning else { return }
+                if self.workLease.isConfirmedStandby(), self.standbyPoll.deferPeriodicRead() {
+                    self.scheduleWorkCheck()
+                    return
+                }
                 await self.checkWorkPermission()
             }
         }
-        Task { await checkWorkPermission() }
-        startAppServer()
+    }
+
+    private func observeUpload(_ response: HTTPURLResponse, started: PermissionRead, epoch: Int) {
+        guard isRunning, !checkingWork, epoch == workLease.epoch else { return }
+        if response.value(forHTTPHeaderField: "x-watchr-paused") == "1" {
+            workSwitchChanged()
+            return
+        }
+        guard response.statusCode == 202,
+              let value = response.value(forHTTPHeaderField: "x-watchr-permission"),
+              let next = try? JSONDecoder().decode(WorkSwitchPermission.self, from: Data(value.utf8)),
+              let delay = workLease.renew(next, started: started, epoch: epoch) else { return }
+        scheduleWorkCheck(after: delay)
+        ConnectionTelemetry.recorder.setPermission(next.configured ? .active : .unconfigured,
+            revision: next.revision, remaining: max(0, next.leaseSeconds - started.elapsed()))
     }
 
     private func beginMonitoring() {
@@ -550,9 +574,11 @@ final class ConnectorController: ObservableObject {
         defer { checkingWork = false }
         repeat {
             workCheckAgain = false
+            workLease.fenceUploads()
+            scheduleWorkCheck()
             let generation = workGeneration
             let wasAllowed = workLease.allowsWork()
-            let started = ProcessInfo.processInfo.systemUptime
+            let started = PermissionRead()
             let requestedSite = siteURL
             let requestedToken = token
             do {
@@ -568,7 +594,8 @@ final class ConnectorController: ObservableObject {
                 if generation != workGeneration || requestedSite != siteURL || requestedToken != token {
                     workCheckAgain = true; continue
                 }
-                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                supportsBatches = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "x-watchr-batch") == "1"
+                let elapsed = started.elapsed()
                 let resumed = acceptWorkPermission(permission, elapsed: elapsed)
                 ConnectionTelemetry.recorder.setPermission(!permission.configured ? .unconfigured : permission.state == "active" ? .active : permission.state == "standby" ? .off : .unavailable, revision: permission.revision, remaining: max(0, permission.leaseSeconds - elapsed))
                 if !wasAllowed && workLease.allowsWork() {
@@ -1385,17 +1412,32 @@ final class ConnectorController: ObservableObject {
             defer { drainingOutbox = false }
             let verified = startupUploads.filter { !internalReviewThreads.contains($0.value) }
             let sync = metadata(for: url)
-            let result = await deliverBatch(outbox: outbox, metadata: sync, startupIDs: Set(verified.keys), shouldContinue: {
-                self.isRunning && self.workLease.allowsWork() && self.ingestURL == url && self.token == requestedToken
-            }, diagnostics: diagnostics, attempts: deliveryAttempts) { body in
+            let generation = workGeneration
+            @MainActor func upload(_ body: Data, grouped: Bool) async throws -> (Int, Data) {
                 var request = URLRequest(url: url, timeoutInterval: 15)
                 request.httpMethod = "POST"
                 request.httpBody = body
                 request.setValue("application/json", forHTTPHeaderField: "content-type")
                 request.setValue("Bearer \(requestedToken)", forHTTPHeaderField: "authorization")
-                let (_, response) = try await ConnectionTelemetry.recorder.data(for: request, session: ingestSession, operation: .upload, trigger: .automatic)
+                if grouped { request.setValue("1", forHTTPHeaderField: "x-watchr-batch") }
+                let started = PermissionRead()
+                let epoch = workLease.epoch
+                let (data, response) = try await ConnectionTelemetry.recorder.data(for: request, session: ingestSession, operation: .upload, trigger: .automatic)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                return http.statusCode
+                if ingestURL == url, token == requestedToken {
+                    // A rollback between the capability read and upload must not strand the queue.
+                    if grouped, [400, 413, 422].contains(http.statusCode) { supportsBatches = false }
+                    observeUpload(http, started: started, epoch: epoch)
+                }
+                return (http.statusCode, data)
+            }
+            var group: (@MainActor (Data) async throws -> (Int, Data))?
+            if supportsBatches { group = { try await upload($0, grouped: true) } }
+            let result = await deliverBatch(outbox: outbox, metadata: sync, startupIDs: Set(verified.keys), shouldContinue: {
+                self.isRunning && self.workGeneration == generation && self.workLease.allowsWork() &&
+                    self.ingestURL == url && self.token == requestedToken
+            }, diagnostics: diagnostics, attempts: deliveryAttempts, sendGroup: group) { body in
+                try await upload(body, grouped: false).0
             }
             if result.pending == 0 && result.error == nil { startupUploads.removeAll() }
             sentEventCount += result.sent
@@ -1433,6 +1475,9 @@ final class ConnectorController: ObservableObject {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        let requestedSite = siteURL
+        let requestedToken = token
+        let epoch = workLease.epoch
         Task {
             defer {
                 // Serialize transitions so a delayed failure cannot overwrite recovery.
@@ -1442,8 +1487,14 @@ final class ConnectorController: ObservableObject {
                 }
             }
             do {
+                guard isRunning, workLease.allowsWork(), epoch == workLease.epoch,
+                      siteURL == requestedSite, token == requestedToken else { return }
+                let started = PermissionRead()
                 let (_, response) = try await ConnectionTelemetry.recorder.data(for: request, session: ingestSession, operation: .health, trigger: .automatic)
                 if let http = response as? HTTPURLResponse {
+                    if siteURL == requestedSite, token == requestedToken {
+                        observeUpload(http, started: started, epoch: epoch)
+                    }
                     if (200..<300).contains(http.statusCode) { diagnostics.success(.collectorHealth, queued: pendingEventCount) }
                     else { diagnostics.record(.collectorHealth, category: .http, httpStatus: http.statusCode, queued: pendingEventCount) }
                 } else { diagnostics.record(.collectorHealth, category: .connection, queued: pendingEventCount) }

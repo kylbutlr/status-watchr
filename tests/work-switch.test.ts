@@ -72,6 +72,39 @@ describe("App Switchr prevents hosted work before Neon", () => {
     await retention();
     expect(database.open).not.toHaveBeenCalled();
   });
+  it("rejects unauthenticated groups before Switchr and advertises batching to authenticated collectors", async () => {
+    const check = configured("active");
+    vi.stubEnv("WATCHR_INGEST_TOKEN", "ingest");
+    const request = new Request("https://watchr.test/api/events", { method: "POST", headers: { "x-watchr-batch": "1" }, body: "{}" });
+    expect((await handler(request)).status).toBe(401);
+    expect(check).not.toHaveBeenCalled();
+    const read = await handler(new Request("https://watchr.test/api/work-state", { headers: { authorization: "Bearer ingest" } }));
+    expect(read.headers.get("x-watchr-batch")).toBe("1");
+    expect(read.headers.get("cache-control")).toBe("no-store");
+    expect(check).toHaveBeenCalledOnce();
+  });
+
+  it("stops between items at the cutoff without losing earlier acknowledgments", async () => {
+    const check = configured("active", 10);
+    vi.stubEnv("DATABASE_URL", "postgres://unused");
+    vi.stubEnv("WATCHR_INGEST_TOKEN", "ingest");
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const query = vi.fn(async () => { now += 11_000; return [{ thread_id: "ignored" }]; });
+    database.open.mockReturnValue(query);
+    try {
+      const events = ["first", "second", "third"].map(eventId => ({ eventId, sessionId: "ignored", eventType: "test", title: "Test", status: "working" }));
+      const response = await handler(new Request("https://watchr.test/api/events", {
+        method: "POST", headers: { authorization: "Bearer ingest", "x-watchr-batch": "1" }, body: JSON.stringify({ events }),
+      }));
+      expect(check).toHaveBeenCalledOnce();
+      expect(query).toHaveBeenCalledOnce();
+      expect(response.headers.get("x-watchr-paused")).toBe("1");
+      expect(response.headers.has("x-watchr-permission")).toBe(false);
+      expect(await response.json()).toEqual({ results: [{ eventId: "first", status: 202 }, { eventId: "second", status: 503 }] });
+    } finally { clock.mockRestore(); }
+  });
+
   it("resumes maintenance after On", async () => {
     configured("active"); vi.stubEnv("DATABASE_URL", "postgres://unused");
     database.open.mockReturnValue(vi.fn(async () => []));
