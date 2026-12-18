@@ -38,7 +38,11 @@ struct WorkSwitchLease {
                          now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard permission.valid else { invalidate(); return }
         self.permission = permission
-        let remaining = max(0, permission.leaseSeconds - elapsed)
+        // Switchr grants zero seconds of *work* when Off. A verified Off
+        // observation may suppress local scans until the next mandatory read.
+        // Only the active state can authorize work, with its original lease.
+        let standby = permission.configured && permission.state == "standby" && permission.leaseSeconds == 0
+        let remaining = max(0, (standby ? 120 : permission.leaseSeconds) - elapsed)
         expiresAt = now.timeIntervalSince1970 + remaining
         expiresUptime = uptime + remaining
     }

@@ -3,9 +3,9 @@ import { neon } from "@neondatabase/serverless";
 import { retryNotificationWakes } from "./lib/notification-wakes.js";
 
 export default async function handler() {
-  if (!process.env.DATABASE_URL || !await automaticWorkAllowed()) return;
+  if (!process.env.DATABASE_URL) return;
   try {
-    await retryNotificationWakes(() => neon(process.env.DATABASE_URL!));
+    await retryNotificationWakes(() => neon(process.env.DATABASE_URL!), undefined, automaticWorkAllowed);
   } catch {
     console.error("Status Watchr notification retry or retention unavailable");
     throw new Error("Notification maintenance unavailable");
