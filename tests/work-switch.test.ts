@@ -7,6 +7,7 @@ import maintenance from "../netlify/functions/notification-retry.mts";
 import retention from '../netlify/functions/retention-scheduled.mts';
 import { workPermission } from "../netlify/functions/lib/work-switch";
 import { validPermission } from "../src/work-switch";
+import { getStore, resetBlobs } from "./blob-fixture";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 function configured(state = "standby", leaseSeconds = 60) {
@@ -17,6 +18,33 @@ function configured(state = "standby", leaseSeconds = 60) {
   return fetch;
 }
 describe("App Switchr prevents hosted work before Neon", () => {
+  it("checks Switchr only for bootstrap or due retries and keeps blocked receipts", async () => {
+    resetBlobs();
+    const fetch = configured("standby", 0);
+    vi.stubEnv("DATABASE_URL", "postgres://unused");
+    const store = getStore({ name: "watchr-notification-wakes-v1" });
+    await maintenance();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await store.setJSON("initialized", true);
+    await maintenance();
+    await store.setJSON("wakes/later", { dueAt: Date.now() + 120000 });
+    await maintenance();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await store.setJSON("wakes/ready", { dueAt: 0 });
+    await maintenance();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await store.get("wakes/ready")).toEqual({ dueAt: 0 });
+    expect(database.open).not.toHaveBeenCalled();
+    const on = configured("active");
+    vi.stubEnv("WATCHR_VAPID_PUBLIC_KEY", "");
+    database.open.mockReturnValue(vi.fn(async () => []));
+    await maintenance();
+    expect(on).toHaveBeenCalledOnce();
+    expect(database.open).toHaveBeenCalledOnce();
+    expect(await store.get("wakes/ready")).toBeNull();
+    expect(await store.get("wakes/later")).not.toBeNull();
+    resetBlobs();
+  });
   it("keeps the unconfigured deployment active and fails closed for partial setup", async () => {
     vi.stubEnv("APP_SWITCHR_URL", ""); vi.stubEnv("APP_SWITCHR_READER_TOKEN", "");
     expect((await workPermission()).configured).toBe(false);

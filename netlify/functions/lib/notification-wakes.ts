@@ -44,10 +44,12 @@ async function recoverLegacyJobs(sql: SQL) {
   await store().setJSON('initialized', true);
 }
 
-export async function retryNotificationWakes(database: () => SQL, send = sendPush) {
+export async function retryNotificationWakes(database: () => SQL, send = sendPush,
+  allowed: () => Promise<boolean> = async () => true) {
   const blobs = store();
   let sql: SQL | undefined;
   if (!await blobs.get('initialized', { type: 'json' })) {
+    if (!await allowed()) return;
     sql = database();
     await recoverLegacyJobs(sql);
   }
@@ -56,7 +58,12 @@ export async function retryNotificationWakes(database: () => SQL, send = sendPus
     for (const { key } of page.blobs) {
       const wake = await blobs.get(key, { type: 'json' }) as Wake | null;
       if (!wake || wake.dueAt > Date.now()) continue;
-      sql ??= database();
+      // Only an eligible delivery needs the authenticated switch check.
+      // A denied tick leaves every wake intact for the next attempt.
+      if (!sql) {
+        if (!await allowed()) return;
+        sql = database();
+      }
       await drainNotifications(sql, send, wake.notificationId);
       await settleNotificationWake(sql, { ...wake, key });
       if (++processed >= 50) return;

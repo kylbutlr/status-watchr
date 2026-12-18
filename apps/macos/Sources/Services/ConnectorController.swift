@@ -255,6 +255,7 @@ final class ConnectorController: ObservableObject {
     private var inputPipe: Pipe?
     @Published private(set) var workSwitchStatus: String? = "Switchr: Pending"
     private var workLease = WorkSwitchLease()
+    private var standbyPoll = StandbyPoll()
     private var workTimer: Timer?
     private var checkingWork = false
     private var workCheckAgain = false
@@ -371,6 +372,7 @@ final class ConnectorController: ObservableObject {
             return
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(workSwitchChanged), name: Notification.Name("com.kylbutlr.app-switchr.state-changed"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(standbyObserved(_:)), name: StandbyPoll.notification, object: nil)
         do { try discardUnconfirmedAttention(attentionStateStore) }
         catch { lastError = "Saved attention state unavailable. Attention continuity cannot be verified." }
         if hooksEnabled { hookServer.start() }
@@ -410,7 +412,11 @@ final class ConnectorController: ObservableObject {
 
         beginMonitoring()
         workTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in await self?.checkWorkPermission() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.workLease.isConfirmedStandby(), self.standbyPoll.deferPeriodicRead() { return }
+                await self.checkWorkPermission()
+            }
         }
         Task { await checkWorkPermission() }
         startAppServer()
@@ -499,6 +505,7 @@ final class ConnectorController: ObservableObject {
         }
         workGeneration += 1
         workTimer?.invalidate(); workTimer = nil
+        standbyPoll.reset()
         workLease.invalidate()
         if !previewOnly { ConnectionTelemetry.recorder.setPermission(.unavailable) }
         workSwitchStatus = "Switchr: Pending"
@@ -523,7 +530,13 @@ final class ConnectorController: ObservableObject {
         requestScan()
     }
 
+    @objc private func standbyObserved(_ note: Notification) {
+        if isRunning { standbyPoll.receive(note) }
+    }
+
     @objc private func workSwitchChanged() {
+        guard isRunning else { return }
+        standbyPoll.reset()
         workGeneration += 1
         workLease.invalidate(); ConnectionTelemetry.recorder.setPermission(.unavailable)
         workSwitchStatus = "Switchr: Pending"
@@ -565,6 +578,8 @@ final class ConnectorController: ObservableObject {
                     drainOutbox()
                 }
             } catch {
+                guard isRunning, generation == workGeneration else { continue }
+                standbyPoll.reset()
                 workLease.invalidate(); ConnectionTelemetry.recorder.setPermission(.unavailable)
                 workSwitchStatus = "Switchr: Pending"
                 resumeLocalObservation()
@@ -575,6 +590,7 @@ final class ConnectorController: ObservableObject {
     @discardableResult
     func acceptWorkPermission(_ permission: WorkSwitchPermission, elapsed: Double = 0) -> Bool {
         workLease.accept(permission, elapsed: elapsed)
+        standbyPoll.reset(standby: workLease.isConfirmedStandby() ? permission.revision : nil)
         workSwitchStatus = workLease.label
         if workLease.isConfirmedStandby() {
             pauseLocalObservation()

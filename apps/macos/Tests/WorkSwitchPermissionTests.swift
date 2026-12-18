@@ -67,7 +67,11 @@ final class WorkSwitchPermissionTests: XCTestCase {
         XCTAssertFalse(lease.isConfirmedStandby(now: now, uptime: 160))
         lease.invalidate()
         XCTAssertFalse(lease.isConfirmedStandby(now: now, uptime: 100))
-        lease.accept(WorkSwitchPermission(configured: true, state: "standby", revision: 2, leaseSeconds: 0), elapsed: 0)
+        lease.accept(WorkSwitchPermission(configured: true, state: "standby", revision: 2, leaseSeconds: 0), elapsed: 0, now: now, uptime: 100)
+        XCTAssertTrue(lease.isConfirmedStandby(now: now, uptime: 100))
+        XCTAssertFalse(lease.allowsWork(now: now, uptime: 100))
+        XCTAssertFalse(lease.isConfirmedStandby(now: now.addingTimeInterval(120), uptime: 100))
+        lease.accept(WorkSwitchPermission(configured: true, state: "active", revision: 3, leaseSeconds: 0), elapsed: 0)
         XCTAssertEqual(lease.label, "Switchr: Pending")
     }
 

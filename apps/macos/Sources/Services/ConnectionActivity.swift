@@ -84,6 +84,8 @@ public final class ConnectionRecorder: @unchecked Sendable {
     private var scheduled = false
     private var permission: ConnectionPermission = .unavailable
     private var revision: Int?
+    private var offValidUntil = Date.distantPast
+    private var offValidUptime = -Double.infinity
     private var offObservedAt: Date?
     private var wallExpiry = Date.distantPast
     private var uptimeExpiry = -Double.infinity
@@ -115,7 +117,16 @@ public final class ConnectionRecorder: @unchecked Sendable {
     }
     deinit { timer?.cancel(); if let healthObserver { DistributedNotificationCenter.default().removeObserver(healthObserver) } }
     private func publishHealth() {
-        DistributedNotificationCenter.default().postNotificationName(ConnectionHealth.status, object: app.rawValue, userInfo: ["failed": failed], deliverImmediately: true)
+        // Report a recent authenticated Off without inventing a network request.
+        var info: [String: Any] = ["failed": failed]
+        lock.lock()
+        if permission == .off, let revision, Date() < offValidUntil,
+           ProcessInfo.processInfo.systemUptime < offValidUptime {
+            info["standbyRevision"] = revision
+            info["session"] = session.uuidString
+        }
+        lock.unlock()
+        DistributedNotificationCenter.default().postNotificationName(ConnectionHealth.status, object: app.rawValue, userInfo: info, deliverImmediately: true)
     }
     public static func directory(for app: ConnectionApp) -> URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/\(app == .watchr ? "Status Watchr" : app.rawValue)/connections-v1")
@@ -123,6 +134,10 @@ public final class ConnectionRecorder: @unchecked Sendable {
     public func setPermission(_ value: ConnectionPermission, revision: Int? = nil, remaining: Double = 0) {
         lock.lock(); defer { lock.unlock() }
         if value == .off && permission != .off { offObservedAt = Date() }
+        if value == .off {
+            offValidUntil = Date().addingTimeInterval(120)
+            offValidUptime = ProcessInfo.processInfo.systemUptime + 120
+        }
         permission = value; self.revision = revision
         let bounded = remaining.isFinite ? min(60, max(0, remaining)) : 0
         wallExpiry = Date().addingTimeInterval(bounded)
