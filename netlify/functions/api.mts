@@ -334,13 +334,16 @@ async function route(request: Request, { database: openDatabase = database, hasS
     if (!hasValidIngestToken(request)) return json({ error: "Ingestion authentication required" }, 401);
     try {
       const body = normalizedIngestEvent(await readJson(request));
+      // Renew only near the 37-day retention boundary. Leave enough time for
+      // a seven-day Mac receipt without invalidating the feed on ordinary retries.
       if (body.eventType === 'local/threads/relationships') {
         const relationships = body.threadRelationships as { threadId: string; parentThreadId: string }[];
         await sql`insert into conversation_relationships(thread_id, parent_thread_id)
           select unnest(${relationships.map(row => row.threadId)}::text[]),
                  unnest(${relationships.map(row => row.parentThreadId)}::text[])
           on conflict(thread_id) do update set parent_thread_id = excluded.parent_thread_id, reported_at = now()
-          where conversation_relationships.parent_thread_id <> excluded.parent_thread_id`;
+          where conversation_relationships.parent_thread_id <> excluded.parent_thread_id
+             or conversation_relationships.reported_at < now() - interval '28 days'`;
         return json({ accepted: true }, 202);
       }
       if (body.eventType === 'local/threads/titles') {
@@ -359,7 +362,9 @@ async function route(request: Request, { database: openDatabase = database, hasS
       if (body.eventType === "local/threads/excluded") {
         await sql.transaction([
           sql`insert into internal_review_threads(thread_id)
-            select unnest(${body.excludedThreadIds}::text[]) on conflict(thread_id) do nothing`,
+            select unnest(${body.excludedThreadIds}::text[])
+            on conflict(thread_id) do update set reported_at = now()
+            where internal_review_threads.reported_at < now() - interval '28 days'`,
           sql`delete from notification_deliveries where delivered_at is null
             and lower(thread_id) = any(${body.excludedThreadIds}::text[])`,
         ]);

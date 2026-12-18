@@ -268,7 +268,6 @@ final class ConnectorController: ObservableObject {
     private var localTimer: Timer?
     private var cachedThreads: [[String: Any]] = []
     private var internalReviewThreads = Set<String>()
-    private var queuedReviewExclusions = Set<String>()
     private let threadStore: CodexThreadStore
     private let finalReplyStore = CodexFinalReplyStore()
     private var missingWAL: MissingWALRetry?
@@ -342,8 +341,7 @@ final class ConnectorController: ObservableObject {
     private var collectingStartupEvents = false
     private var startupUploads: [String: String] = [:]
     private var reportedEventKeys = ConnectorEventDeduper()
-    private var queuedTitleRepairs = Set<String>()
-    private var queuedRelationships = Set<String>()
+    private var metadataSync: MetadataSync?
     private var heartbeatThrottle = ConnectorHeartbeatThrottle()
     private lazy var hookServer = CodexHookServer { [weak self] data in
         DispatchQueue.main.async { [weak self] in self?.handleHook(data) }
@@ -371,6 +369,8 @@ final class ConnectorController: ObservableObject {
             sourceFreshness.observe(available: true, at: Date())
             return
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(saveMetadataOnExit),
+                                               name: NSApplication.willTerminateNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(workSwitchChanged), name: Notification.Name("com.kylbutlr.app-switchr.state-changed"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(standbyObserved(_:)), name: StandbyPoll.notification, object: nil)
         do { try discardUnconfirmedAttention(attentionStateStore) }
@@ -712,33 +712,39 @@ final class ConnectorController: ObservableObject {
         if process?.isRunning == true { hookRequestID = send(method: "hooks/list", params: [:]) }
     }
 
+    private var ingestURL: URL? {
+        guard let url = URL(string: "\(siteURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/events"),
+              canUseWatchrServer(url) else { return nil }
+        return url
+    }
+
+    // A normal quit may interrupt a pass while it awaits its next HTTP response.
+    @objc private func saveMetadataOnExit() {
+        do { try metadataSync?.flush() }
+        catch { diagnostics.record(.delivery, category: .localStorage, queued: pendingEventCount) }
+    }
+
+    private func metadata(for url: URL) -> MetadataSync {
+        if let metadataSync, metadataSync.destination == url { return metadataSync }
+        let sync = MetadataSync(outbox: outbox, destination: url)
+        metadataSync = sync
+        return sync
+    }
+
     private func refreshConversationMetadata() {
-        if !previewOnly, !token.isEmpty, let rows = threadStore.conversationRelationships() {
-            for report in conversationRelationshipEvents(rows) where !queuedRelationships.contains(report.id) {
-                do {
-                    try outbox.enqueue(id: report.id, body: report.body)
-                    queuedRelationships.insert(report.id)
-                } catch { lastError = "Could not queue conversation relationships; will retry." }
-            }
-        }
-        if !previewOnly, !token.isEmpty, let titles = threadStore.subagentTitleRepairs() {
-            for report in conversationTitleRepairEvents(titles) where !queuedTitleRepairs.contains(report.id) {
-                do {
-                    try outbox.enqueue(id: report.id, body: report.body)
-                    queuedTitleRepairs.insert(report.id)
-                } catch { lastError = "Could not queue conversation title repairs; will retry." }
-            }
-        }
-        if let reviews = threadStore.internalReviewIDs() {
+        let reviews = threadStore.internalReviewIDs() ?? []
+        if !reviews.isEmpty {
             internalReviewThreads.formUnion(reviews)
-            pendingAttention = pendingAttention.filter { !reviews.contains($0.key) }
-            for event in internalReviewExclusionEvents(ids: previewOnly || token.isEmpty ? [] : reviews.subtracting(queuedReviewExclusions)) {
-                do {
-                    try outbox.enqueue(id: event.id, body: event.body)
-                    if let body = try JSONSerialization.jsonObject(with: event.body) as? [String: Any],
-                       let ids = body["excludedThreadIds"] as? [String] { queuedReviewExclusions.formUnion(ids) }
-                } catch { lastError = "Could not queue internal review exclusions; will retry." }
-            }
+            pendingAttention = pendingAttention.filter { !internalReviewThreads.contains($0.key) }
+        }
+        guard !previewOnly, !token.isEmpty, let url = ingestURL else { return }
+        do {
+            try metadata(for: url).reconcile(reviews: reviews,
+                                             relationships: threadStore.conversationRelationships() ?? [],
+                                             titles: threadStore.subagentTitleRepairs() ?? [])
+        } catch {
+            lastError = "Could not consolidate conversation metadata. Will retry on the next scan."
+            diagnostics.record(.localQueue, category: .localStorage, queued: pendingEventCount)
         }
     }
 
@@ -1372,18 +1378,21 @@ final class ConnectorController: ObservableObject {
 
     private func drainOutbox() {
         guard isRunning, workLease.allowsWork(), !drainingOutbox, Date() >= deliveryRetryAfter, !token.isEmpty,
-              let url = URL(string: "\(siteURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/events"),
-              canUseWatchrServer(url) else { return }
+              let url = ingestURL else { return }
+        let requestedToken = token
         drainingOutbox = true
         Task {
             defer { drainingOutbox = false }
             let verified = startupUploads.filter { !internalReviewThreads.contains($0.value) }
-            let result = await deliverBatch(outbox: outbox, startupIDs: Set(verified.keys), shouldContinue: { self.isRunning && self.workLease.allowsWork() }, diagnostics: diagnostics, attempts: deliveryAttempts) { body in
+            let sync = metadata(for: url)
+            let result = await deliverBatch(outbox: outbox, metadata: sync, startupIDs: Set(verified.keys), shouldContinue: {
+                self.isRunning && self.workLease.allowsWork() && self.ingestURL == url && self.token == requestedToken
+            }, diagnostics: diagnostics, attempts: deliveryAttempts) { body in
                 var request = URLRequest(url: url, timeoutInterval: 15)
                 request.httpMethod = "POST"
                 request.httpBody = body
                 request.setValue("application/json", forHTTPHeaderField: "content-type")
-                request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+                request.setValue("Bearer \(requestedToken)", forHTTPHeaderField: "authorization")
                 let (_, response) = try await ConnectionTelemetry.recorder.data(for: request, session: ingestSession, operation: .upload, trigger: .automatic)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 return http.statusCode

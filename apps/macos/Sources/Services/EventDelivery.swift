@@ -56,10 +56,12 @@ struct DeliveryBatchResult {
 
 /// Transport is injectable so recovery uses the same path in offline tests and the app.
 @MainActor
-func deliverBatch(outbox: EventOutbox, startupIDs: Set<String> = [], shouldContinue: () -> Bool, diagnostics: DiagnosticHistory? = nil, attempts: DeliveryAttempts? = nil,
+func deliverBatch(outbox: EventOutbox, metadata: MetadataSync? = nil, startupIDs: Set<String> = [],
+                  shouldContinue: () -> Bool, diagnostics: DiagnosticHistory? = nil, attempts: DeliveryAttempts? = nil,
                   send: (Data) async throws -> Int) async -> DeliveryBatchResult {
     var result = DeliveryBatchResult()
     do {
+        try metadata?.prepareForDelivery()
         // Only freshly classified, non-review startup rows may jump the backlog.
         // Exclusion reports still gate all previously queued activity.
         var startup = [URL](), exclusions = [URL](), backlog = [URL]()
@@ -68,10 +70,11 @@ func deliverBatch(outbox: EventOutbox, startupIDs: Set<String> = [], shouldConti
             else if startupIDs.contains(file.deletingPathExtension().lastPathComponent) { startup.append(file) }
             else { backlog.append(file) }
         }
+        let generation = metadata?.generation
         let files = startup + exclusions + backlog
         attempts?.retain(files)
         for file in files.prefix(50) {
-            guard shouldContinue() else { break }
+            guard shouldContinue(), metadata?.generation == generation else { break }
             let original: Data
             let body: Data
             do {
@@ -106,6 +109,10 @@ func deliverBatch(outbox: EventOutbox, startupIDs: Set<String> = [], shouldConti
                 if [400, 413, 422].contains(status) { continue }
                 break
             }
+            if let generation {
+                metadata?.acknowledge(id: file.deletingPathExtension().lastPathComponent,
+                                      body: original, sentGeneration: generation)
+            }
             // The file remains original until acknowledgment. Never erase a newer heartbeat.
             if (try? Data(contentsOf: file)) == original { try FileManager.default.removeItem(at: file) }
             attempts?.completed(file)
@@ -118,6 +125,11 @@ func deliverBatch(outbox: EventOutbox, startupIDs: Set<String> = [], shouldConti
         result.error = "Delivery unavailable. Events are saved locally and will retry."
         result.pending = (try? outbox.pending().count) ?? 0
         diagnostics?.record(.delivery, category: .localStorage, queued: result.pending)
+    }
+    do { try metadata?.flush() }
+    catch {
+        diagnostics?.record(.delivery, category: .localStorage, queued: result.pending)
+        result.error = result.error ?? "Could not save metadata receipts. Some metadata may be sent again."
     }
     return result
 }

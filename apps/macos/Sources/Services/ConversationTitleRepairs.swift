@@ -10,14 +10,17 @@ func conversationTitleRepairEvents(_ rows: [[String: Any]]) -> [(id: String, bod
     }.sorted { $0["threadId"]! < $1["threadId"]! }
     var batches: [[[String: String]]] = []
     var batch: [[String: String]] = []
+    var bytes = 2 // JSON array brackets
     for row in titles {
-        let candidate = batch + [row]
-        let bytes = (try? JSONSerialization.data(withJSONObject: candidate, options: [.sortedKeys]).count) ?? Int.max
-        // The ingestion body cap is 16 KiB, including JSON escaping and UTF-8 headers.
-        if !batch.isEmpty, candidate.count > 100 || bytes > 12_000 {
+        // Count each escaped row once, plus a comma between rows. Leave space
+        // for the event envelope under the 16 KiB ingestion limit.
+        guard let size = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]).count else { continue }
+        if !batch.isEmpty, batch.count >= 100 || bytes + 1 + size > 12_000 {
             batches.append(batch)
             batch = []
+            bytes = 2
         }
+        bytes += (batch.isEmpty ? 0 : 1) + size
         batch.append(row)
     }
     if !batch.isEmpty { batches.append(batch) }

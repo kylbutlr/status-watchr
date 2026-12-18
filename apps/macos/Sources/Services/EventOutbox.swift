@@ -3,18 +3,33 @@ import Foundation
 /// Contains normalized metadata and an optional bounded final-reply preview. Never persist hook input or HTTP response bodies.
 struct EventOutbox {
     let directory: URL
-    init(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Status Watchr/outbox")) {
+    let capacity: Int
+    init(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Status Watchr/outbox"),
+         capacity: Int = 5_000) {
         self.directory = directory
+        self.capacity = min(capacity, 5_000)
     }
 
     func enqueue(id: String, body: Data, now: Date = Date()) throws {
-        guard id.range(of: "^[a-zA-Z0-9-]{1,100}$", options: .regularExpression) != nil else { throw CocoaError(.fileWriteInvalidFileName) }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let files = try pending(now: now)
-        let target = directory.appendingPathComponent(id + ".json")
-        guard files.count < 5_000 || FileManager.default.fileExists(atPath: target.path) else { throw CocoaError(.fileWriteOutOfSpace) }
-        try body.write(to: target, options: [.atomic])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        try write([(id: id, body: body)], pending: files, now: now)
+    }
+
+    /// Use a single inventory for the entire synchronous write. Re-scanning after
+    /// each file makes a large offline queue quadratic and can age out new files.
+    func write(_ events: [(id: String, body: Data)], pending: [URL], now: Date) throws {
+        guard !events.isEmpty else { return }
+        if pending.count + events.count > capacity {
+            let paths = Set(pending.map { $0.deletingPathExtension().lastPathComponent })
+            guard paths.union(events.map(\.id)).count <= capacity else { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        for (id, body) in events {
+            guard id.range(of: "^[a-zA-Z0-9-]{1,100}$", options: .regularExpression) != nil else { throw CocoaError(.fileWriteInvalidFileName) }
+            let target = directory.appendingPathComponent(id + ".json")
+            try body.write(to: target, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600, .modificationDate: now], ofItemAtPath: target.path)
+        }
     }
 
     func pending(now: Date = Date()) throws -> [URL] {
